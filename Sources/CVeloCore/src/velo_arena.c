@@ -2,6 +2,7 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <compression.h>
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -12,6 +13,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
 #endif
@@ -80,10 +84,20 @@ static int velo_slab_init(VeloSlab *slab, size_t min_bytes) {
 
 static int velo_slab_ensure(VeloSlab *slab, size_t extra_bytes) {
     if (slab->used + extra_bytes <= slab->capacity) return 0;
+    size_t needed = slab->used + extra_bytes;
     size_t new_cap = slab->capacity ? slab->capacity : 65536u;
-    while (new_cap < slab->used + extra_bytes) {
-        if (new_cap > SIZE_MAX / 2u) return -1;
-        new_cap *= 2u;
+    if (new_cap < (16u * 1024u * 1024u)) {
+        while (new_cap < needed) {
+            if (new_cap > SIZE_MAX / 2u) return -1;
+            new_cap *= 2u;
+        }
+    } else {
+        while (new_cap < needed) {
+            size_t step = new_cap / 4u;
+            if (step < (4u * 1024u * 1024u)) step = (4u * 1024u * 1024u);
+            if (new_cap > SIZE_MAX - step) return -1;
+            new_cap += step;
+        }
     }
     size_t new_mapped = 0;
     void *new_mem = velo_mmap_aligned(new_cap, &new_mapped);
@@ -124,19 +138,8 @@ static uint32_t velo_arena_crc32c(uint32_t crc, const uint8_t *data, size_t len)
     return ~c;
 }
 
-static uint64_t velo_hash_dev_ino(int32_t dev, uint64_t ino) {
-    uint64_t h = ((uint64_t)(uint32_t)dev * 0x9E3779B97F4A7C15ULL) ^
-                 (ino * 0xBF58476D1CE4E5B9ULL);
-    h ^= h >> 30;
-    h *= 0xBF58476D1CE4E5B9ULL;
-    h ^= h >> 27;
-    h *= 0x94D049BB133111EBULL;
-    h ^= h >> 31;
-    return h;
-}
-
 /* =========================================================================
- * Hash Table Helpers for (dev, ino) & Extension Interning
+ * UTF-8 NFD/NFC Folding & 64-bit Bloom Hash
  * ========================================================================= */
 
 size_t velo_fold_nfc_utf8(const char *in_utf8, size_t in_len, char *out_utf8, size_t out_cap) {
@@ -271,84 +274,8 @@ uint64_t velo_bloom64(const char *folded_utf8, size_t len) {
 }
 
 /* =========================================================================
- * Hash Table Helpers for (dev, ino) & Extension Interning
+ * Extension Interning
  * ========================================================================= */
-
-static int velo_ino_table_init(VeloArena *arena, uint32_t initial_cap) {
-    uint32_t buckets = 1024u;
-    while (buckets < initial_cap * 2u && buckets < (1u << 26)) {
-        buckets <<= 1;
-    }
-    size_t b_mapped = 0;
-    arena->ino_buckets = (uint32_t *)velo_mmap_aligned((size_t)buckets * sizeof(uint32_t), &b_mapped);
-    if (!arena->ino_buckets) return -1;
-    arena->ino_bucket_count = buckets;
-    memset(arena->ino_buckets, 0xFF, (size_t)buckets * sizeof(uint32_t)); /* UINT32_MAX */
-
-    uint32_t slot_cap = initial_cap > 256u ? initial_cap : 256u;
-    size_t s_mapped = 0;
-    arena->ino_slots = (VeloInoSlot *)velo_mmap_aligned((size_t)slot_cap * sizeof(VeloInoSlot), &s_mapped);
-    if (!arena->ino_slots) {
-        velo_munmap_aligned(arena->ino_buckets, b_mapped);
-        arena->ino_buckets = NULL;
-        return -1;
-    }
-    arena->ino_slot_count = 0;
-    arena->ino_slot_cap = (uint32_t)(s_mapped / sizeof(VeloInoSlot));
-    return 0;
-}
-
-static int velo_ino_rehash(VeloArena *arena, uint32_t new_buckets) {
-    size_t new_mapped = 0;
-    uint32_t *nb = (uint32_t *)velo_mmap_aligned((size_t)new_buckets * sizeof(uint32_t), &new_mapped);
-    if (!nb) return -1;
-    memset(nb, 0xFF, (size_t)new_buckets * sizeof(uint32_t));
-
-    uint32_t mask = new_buckets - 1u;
-    for (uint32_t i = 0; i < arena->ino_slot_count; i++) {
-        uint32_t b = (uint32_t)(arena->ino_slots[i].key & mask);
-        arena->ino_slots[i].next_idx = nb[b];
-        nb[b] = i;
-    }
-    velo_munmap_aligned(arena->ino_buckets, (size_t)arena->ino_bucket_count * sizeof(uint32_t));
-    arena->ino_buckets = nb;
-    arena->ino_bucket_count = new_buckets;
-    return 0;
-}
-
-static int velo_ino_insert(VeloArena *arena, int32_t dev, uint64_t ino, VeloNodeID node_id) {
-    if (ino == 0) return 0;
-
-    if (arena->ino_slot_count >= arena->ino_slot_cap) {
-        uint32_t new_cap = arena->ino_slot_cap ? arena->ino_slot_cap * 2u : 1024u;
-        size_t s_mapped = 0;
-        VeloInoSlot *ns = (VeloInoSlot *)velo_mmap_aligned((size_t)new_cap * sizeof(VeloInoSlot), &s_mapped);
-        if (!ns) return -1;
-        if (arena->ino_slots && arena->ino_slot_count > 0) {
-            memcpy(ns, arena->ino_slots, (size_t)arena->ino_slot_count * sizeof(VeloInoSlot));
-            velo_munmap_aligned(arena->ino_slots, (size_t)arena->ino_slot_cap * sizeof(VeloInoSlot));
-        }
-        arena->ino_slots = ns;
-        arena->ino_slot_cap = (uint32_t)(s_mapped / sizeof(VeloInoSlot));
-    }
-
-    if ((uint64_t)arena->ino_slot_count * 4ULL >= (uint64_t)arena->ino_bucket_count * 3ULL) {
-        if (arena->ino_bucket_count < (1u << 28)) {
-            if (velo_ino_rehash(arena, arena->ino_bucket_count * 2u) != 0) return -1;
-        }
-    }
-
-    uint64_t h = velo_hash_dev_ino(dev, ino);
-    uint32_t b = (uint32_t)(h & (arena->ino_bucket_count - 1u));
-    uint32_t slot_idx = arena->ino_slot_count++;
-    arena->ino_slots[slot_idx].key = h;
-    arena->ino_slots[slot_idx].dev = dev;
-    arena->ino_slots[slot_idx].ino = ino;
-    arena->ino_slots[slot_idx].node_id = node_id;
-    arena->ino_slots[slot_idx].next_idx = arena->ino_buckets[b];
-    arena->ino_buckets[b] = slot_idx;
-    return 0;
-}
 
 static uint16_t velo_intern_ext(VeloArena *arena, const char *name, uint16_t name_len, uint32_t flags) {
     if (!name || name_len == 0) return 0;
@@ -407,9 +334,9 @@ static uint16_t velo_intern_ext(VeloArena *arena, const char *name, uint16_t nam
 static int velo_arena_alloc_columns(VeloArena *arena, uint32_t cap) {
     size_t c = (size_t)cap;
     if (!(arena->parent_id      = velo_mmap_aligned(c * sizeof(VeloNodeID), NULL))) return -1;
-    if (!(arena->name_offset    = velo_mmap_aligned(c * sizeof(uint64_t), NULL))) return -1;
+    if (!(arena->name_offset    = velo_mmap_aligned(c * sizeof(uint32_t), NULL))) return -1;
     if (!(arena->name_len       = velo_mmap_aligned(c * sizeof(uint16_t), NULL))) return -1;
-    if (!(arena->folded_offset  = velo_mmap_aligned(c * sizeof(uint64_t), NULL))) return -1;
+    if (!(arena->folded_offset  = velo_mmap_aligned(c * sizeof(uint32_t), NULL))) return -1;
     if (!(arena->folded_len     = velo_mmap_aligned(c * sizeof(uint16_t), NULL))) return -1;
     if (!(arena->ext_id         = velo_mmap_aligned(c * sizeof(uint16_t), NULL))) return -1;
     if (!(arena->name_bloom64   = velo_mmap_aligned(c * sizeof(uint64_t), NULL))) return -1;
@@ -418,7 +345,7 @@ static int velo_arena_alloc_columns(VeloArena *arena, uint32_t cap) {
     if (!(arena->physical_bytes = velo_mmap_aligned(c * sizeof(uint64_t), NULL))) return -1;
     if (!(arena->logical_bytes  = velo_mmap_aligned(c * sizeof(uint64_t), NULL))) return -1;
     if (!(arena->mtime_sec      = velo_mmap_aligned(c * sizeof(int64_t), NULL))) return -1;
-    if (!(arena->birthtime_sec  = velo_mmap_aligned(c * sizeof(int64_t), NULL))) return -1;
+    if (!(arena->birthtime_sec  = velo_mmap_aligned(c * sizeof(uint32_t), NULL))) return -1;
     if (!(arena->frecency       = velo_mmap_aligned(c * sizeof(float), NULL))) return -1;
     if (!(arena->ino            = velo_mmap_aligned(c * sizeof(uint64_t), NULL))) return -1;
     if (!(arena->dev            = velo_mmap_aligned(c * sizeof(int32_t), NULL))) return -1;
@@ -430,9 +357,9 @@ static int velo_arena_alloc_columns(VeloArena *arena, uint32_t cap) {
 static int velo_arena_grow_columns(VeloArena *arena, uint32_t new_cap) {
     uint32_t old_cap = arena->capacity;
     if (velo_grow_column((void **)&arena->parent_id, old_cap, new_cap, sizeof(VeloNodeID)) != 0) return -1;
-    if (velo_grow_column((void **)&arena->name_offset, old_cap, new_cap, sizeof(uint64_t)) != 0) return -1;
+    if (velo_grow_column((void **)&arena->name_offset, old_cap, new_cap, sizeof(uint32_t)) != 0) return -1;
     if (velo_grow_column((void **)&arena->name_len, old_cap, new_cap, sizeof(uint16_t)) != 0) return -1;
-    if (velo_grow_column((void **)&arena->folded_offset, old_cap, new_cap, sizeof(uint64_t)) != 0) return -1;
+    if (velo_grow_column((void **)&arena->folded_offset, old_cap, new_cap, sizeof(uint32_t)) != 0) return -1;
     if (velo_grow_column((void **)&arena->folded_len, old_cap, new_cap, sizeof(uint16_t)) != 0) return -1;
     if (velo_grow_column((void **)&arena->ext_id, old_cap, new_cap, sizeof(uint16_t)) != 0) return -1;
     if (velo_grow_column((void **)&arena->name_bloom64, old_cap, new_cap, sizeof(uint64_t)) != 0) return -1;
@@ -441,7 +368,7 @@ static int velo_arena_grow_columns(VeloArena *arena, uint32_t new_cap) {
     if (velo_grow_column((void **)&arena->physical_bytes, old_cap, new_cap, sizeof(uint64_t)) != 0) return -1;
     if (velo_grow_column((void **)&arena->logical_bytes, old_cap, new_cap, sizeof(uint64_t)) != 0) return -1;
     if (velo_grow_column((void **)&arena->mtime_sec, old_cap, new_cap, sizeof(int64_t)) != 0) return -1;
-    if (velo_grow_column((void **)&arena->birthtime_sec, old_cap, new_cap, sizeof(int64_t)) != 0) return -1;
+    if (velo_grow_column((void **)&arena->birthtime_sec, old_cap, new_cap, sizeof(uint32_t)) != 0) return -1;
     if (velo_grow_column((void **)&arena->frecency, old_cap, new_cap, sizeof(float)) != 0) return -1;
     if (velo_grow_column((void **)&arena->ino, old_cap, new_cap, sizeof(uint64_t)) != 0) return -1;
     if (velo_grow_column((void **)&arena->dev, old_cap, new_cap, sizeof(int32_t)) != 0) return -1;
@@ -488,11 +415,6 @@ VeloArena *velo_arena_create(uint32_t initial_capacity) {
     arena->ext_names[0] = strdup("");
     arena->ext_count = 1u;
 
-    if (velo_ino_table_init(arena, cap) != 0) {
-        velo_arena_destroy(arena);
-        return NULL;
-    }
-
     return arena;
 }
 
@@ -501,9 +423,9 @@ void velo_arena_destroy(VeloArena *arena) {
     size_t c = (size_t)arena->capacity;
 
     velo_munmap_aligned(arena->parent_id, c * sizeof(VeloNodeID));
-    velo_munmap_aligned(arena->name_offset, c * sizeof(uint64_t));
+    velo_munmap_aligned(arena->name_offset, c * sizeof(uint32_t));
     velo_munmap_aligned(arena->name_len, c * sizeof(uint16_t));
-    velo_munmap_aligned(arena->folded_offset, c * sizeof(uint64_t));
+    velo_munmap_aligned(arena->folded_offset, c * sizeof(uint32_t));
     velo_munmap_aligned(arena->folded_len, c * sizeof(uint16_t));
     velo_munmap_aligned(arena->ext_id, c * sizeof(uint16_t));
     velo_munmap_aligned(arena->name_bloom64, c * sizeof(uint64_t));
@@ -512,7 +434,7 @@ void velo_arena_destroy(VeloArena *arena) {
     velo_munmap_aligned(arena->physical_bytes, c * sizeof(uint64_t));
     velo_munmap_aligned(arena->logical_bytes, c * sizeof(uint64_t));
     velo_munmap_aligned(arena->mtime_sec, c * sizeof(int64_t));
-    velo_munmap_aligned(arena->birthtime_sec, c * sizeof(int64_t));
+    velo_munmap_aligned(arena->birthtime_sec, c * sizeof(uint32_t));
     velo_munmap_aligned(arena->frecency, c * sizeof(float));
     velo_munmap_aligned(arena->ino, c * sizeof(uint64_t));
     velo_munmap_aligned(arena->dev, c * sizeof(int32_t));
@@ -531,13 +453,6 @@ void velo_arena_destroy(VeloArena *arena) {
             free(arena->ext_names[i]);
         }
         free(arena->ext_names);
-    }
-
-    if (arena->ino_buckets) {
-        velo_munmap_aligned(arena->ino_buckets, (size_t)arena->ino_bucket_count * sizeof(uint32_t));
-    }
-    if (arena->ino_slots) {
-        velo_munmap_aligned(arena->ino_slots, (size_t)arena->ino_slot_cap * sizeof(VeloInoSlot));
     }
 
     pthread_rwlock_destroy(&arena->rwlock);
@@ -596,7 +511,11 @@ VeloNodeID velo_arena_add_node(
     }
 
     VeloNodeID id = arena->count;
-    uint64_t raw_off = arena->name_slab.used;
+    if (arena->name_slab.used > (size_t)UINT32_MAX - (size_t)name_len - 1u) {
+        pthread_rwlock_unlock(&arena->rwlock);
+        return VELO_NODE_INVALID;
+    }
+    uint32_t raw_off = (uint32_t)arena->name_slab.used;
     if (name_len > 0) {
         memcpy(arena->name_slab.base + raw_off, raw_name, name_len);
     }
@@ -606,7 +525,7 @@ VeloNodeID velo_arena_add_node(
         arena->folded_slab = arena->name_slab;
     }
 
-    uint64_t fold_off = raw_off;
+    uint32_t fold_off = raw_off;
     uint16_t fold_len = name_len;
 
     if (name_len > 0 && !velo_is_ascii_lower_only(raw_name, name_len)) {
@@ -629,23 +548,25 @@ VeloNodeID velo_arena_add_node(
         if (fl > UINT16_MAX) fl = UINT16_MAX;
 
         if (unified_slab) {
-            if (velo_slab_ensure(&arena->name_slab, fl + 1u) != 0) {
+            if (arena->name_slab.used > (size_t)UINT32_MAX - fl - 1u ||
+                velo_slab_ensure(&arena->name_slab, fl + 1u) != 0) {
                 free(heap_buf);
                 pthread_rwlock_unlock(&arena->rwlock);
                 return VELO_NODE_INVALID;
             }
-            fold_off = arena->name_slab.used;
+            fold_off = (uint32_t)arena->name_slab.used;
             if (fl > 0) memcpy(arena->name_slab.base + fold_off, tmp, fl);
             arena->name_slab.base[fold_off + fl] = '\0';
             arena->name_slab.used += fl + 1u;
             arena->folded_slab = arena->name_slab;
         } else {
-            if (velo_slab_ensure(&arena->folded_slab, fl + 1u) != 0) {
+            if (arena->folded_slab.used > (size_t)UINT32_MAX - fl - 1u ||
+                velo_slab_ensure(&arena->folded_slab, fl + 1u) != 0) {
                 free(heap_buf);
                 pthread_rwlock_unlock(&arena->rwlock);
                 return VELO_NODE_INVALID;
             }
-            fold_off = arena->folded_slab.used;
+            fold_off = (uint32_t)arena->folded_slab.used;
             if (fl > 0) memcpy(arena->folded_slab.base + fold_off, tmp, fl);
             arena->folded_slab.base[fold_off + fl] = '\0';
             arena->folded_slab.used += fl + 1u;
@@ -662,6 +583,9 @@ VeloNodeID velo_arena_add_node(
     }
 
     uint16_t ext = velo_intern_ext(arena, raw_name ? raw_name : "", name_len, flags);
+    uint32_t btime32 = (birthtime_sec > 0)
+        ? ((uint64_t)birthtime_sec > UINT32_MAX ? UINT32_MAX : (uint32_t)birthtime_sec)
+        : 0u;
 
     arena->parent_id[id]      = parent_id;
     arena->name_offset[id]    = raw_off;
@@ -675,7 +599,7 @@ VeloNodeID velo_arena_add_node(
     arena->physical_bytes[id] = physical_bytes;
     arena->logical_bytes[id]  = logical_bytes;
     arena->mtime_sec[id]      = mtime_sec;
-    arena->birthtime_sec[id]  = birthtime_sec;
+    arena->birthtime_sec[id]  = btime32;
     arena->frecency[id]       = 0.0f;
     arena->ino[id]            = ino;
     arena->dev[id]            = dev;
@@ -683,10 +607,6 @@ VeloNodeID velo_arena_add_node(
     arena->tag_mask[id]       = tag_mask;
 
     arena->count = id + 1u;
-
-    if (ino != 0) {
-        (void)velo_ino_insert(arena, dev, ino, id);
-    }
 
     pthread_rwlock_unlock(&arena->rwlock);
     return id;
@@ -716,7 +636,7 @@ bool velo_arena_get_node(const VeloArena *arena, VeloNodeID node_id, VeloNodeVie
     out_view->logical_bytes  = arena->logical_bytes[node_id];
     out_view->physical_bytes = arena->physical_bytes[node_id];
     out_view->mtime_sec      = arena->mtime_sec[node_id];
-    out_view->birthtime_sec  = arena->birthtime_sec[node_id];
+    out_view->birthtime_sec  = (int64_t)arena->birthtime_sec[node_id];
     out_view->ino            = arena->ino[node_id];
     out_view->dev            = arena->dev[node_id];
     out_view->ext_id         = arena->ext_id[node_id];
@@ -850,22 +770,21 @@ size_t velo_arena_ram_bytes(const VeloArena *arena) {
     if (!arena || arena->magic != VELO_ARENA_MAGIC) return 0;
     pthread_rwlock_rdlock((pthread_rwlock_t *)&arena->rwlock);
 
+    size_t c = (size_t)arena->capacity;
     size_t total = sizeof(VeloArena);
-    total += velo_round_up_page((size_t)arena->capacity * sizeof(VeloNodeID));
-    total += velo_round_up_page((size_t)arena->capacity * sizeof(uint64_t)) * 7u;
-    total += velo_round_up_page((size_t)arena->capacity * sizeof(uint16_t)) * 3u;
-    total += velo_round_up_page((size_t)arena->capacity * sizeof(uint32_t));
-    total += velo_round_up_page((size_t)arena->capacity * sizeof(int64_t)) * 2u;
-    total += velo_round_up_page((size_t)arena->capacity * sizeof(float));
-    total += velo_round_up_page((size_t)arena->capacity * sizeof(int32_t));
-    total += velo_round_up_page((size_t)arena->capacity * sizeof(uint8_t)) * 2u;
+    total += velo_round_up_page(c * sizeof(VeloNodeID));          /* parent_id */
+    total += velo_round_up_page(c * sizeof(uint32_t)) * 4u;       /* name_offset, folded_offset, flags, birthtime_sec */
+    total += velo_round_up_page(c * sizeof(uint16_t)) * 3u;       /* name_len, folded_len, ext_id */
+    total += velo_round_up_page(c * sizeof(uint64_t)) * 5u;       /* name_bloom64, path_bloom64, physical_bytes, logical_bytes, ino */
+    total += velo_round_up_page(c * sizeof(int64_t));             /* mtime_sec */
+    total += velo_round_up_page(c * sizeof(float));               /* frecency */
+    total += velo_round_up_page(c * sizeof(int32_t));             /* dev */
+    total += velo_round_up_page(c * sizeof(uint8_t)) * 2u;        /* git_status, tag_mask */
 
     total += arena->name_slab.capacity;
     if (arena->folded_slab.base && arena->folded_slab.base != arena->name_slab.base) {
         total += arena->folded_slab.capacity;
     }
-    total += (size_t)arena->ino_bucket_count * sizeof(uint32_t);
-    total += (size_t)arena->ino_slot_cap * sizeof(VeloInoSlot);
     total += (size_t)arena->ext_cap * sizeof(char *);
 
     pthread_rwlock_unlock((pthread_rwlock_t *)&arena->rwlock);
@@ -904,19 +823,37 @@ size_t velo_arena_find_hardlinks(
     size_t found = 0;
     pthread_rwlock_rdlock((pthread_rwlock_t *)&arena->rwlock);
 
-    if (arena->ino_buckets && arena->ino_bucket_count > 0) {
-        uint64_t h = velo_hash_dev_ino(dev, ino);
-        uint32_t b = (uint32_t)(h & (arena->ino_bucket_count - 1u));
-        uint32_t idx = arena->ino_buckets[b];
-        while (idx != UINT32_MAX && found < max_nodes) {
-            const VeloInoSlot *slot = &arena->ino_slots[idx];
-            if (slot->ino == ino && slot->dev == dev) {
-                VeloNodeID nid = slot->node_id;
-                if (nid < arena->count && !(arena->flags[nid] & VELO_FLAG_TOMBSTONE)) {
+    uint32_t count = arena->count;
+    const uint64_t *inos = arena->ino;
+    const int32_t *devs = arena->dev;
+    const uint32_t *flags = arena->flags;
+    uint32_t i = 0;
+
+#if defined(__aarch64__)
+    uint64x2_t target = vdupq_n_u64(ino);
+    for (; i + 8u <= count && found < max_nodes; i += 8u) {
+        uint64x2_t v0 = vld1q_u64(inos + i);
+        uint64x2_t v1 = vld1q_u64(inos + i + 2u);
+        uint64x2_t v2 = vld1q_u64(inos + i + 4u);
+        uint64x2_t v3 = vld1q_u64(inos + i + 6u);
+        uint64x2_t m0 = vceqq_u64(v0, target);
+        uint64x2_t m1 = vceqq_u64(v1, target);
+        uint64x2_t m2 = vceqq_u64(v2, target);
+        uint64x2_t m3 = vceqq_u64(v3, target);
+        uint64x2_t any = vorrq_u64(vorrq_u64(m0, m1), vorrq_u64(m2, m3));
+        if (vmaxvq_u32(vreinterpretq_u32_u64(any)) != 0u) {
+            for (uint32_t k = 0; k < 8u && found < max_nodes; k++) {
+                uint32_t nid = i + k;
+                if (inos[nid] == ino && devs[nid] == dev && !(flags[nid] & VELO_FLAG_TOMBSTONE)) {
                     out_nodes[found++] = nid;
                 }
             }
-            idx = slot->next_idx;
+        }
+    }
+#endif
+    for (; i < count && found < max_nodes; i++) {
+        if (inos[i] == ino && devs[i] == dev && !(flags[i] & VELO_FLAG_TOMBSTONE)) {
+            out_nodes[found++] = i;
         }
     }
 
@@ -925,8 +862,19 @@ size_t velo_arena_find_hardlinks(
 }
 
 /* =========================================================================
- * Warm-Start Compressed Cache (.velocache)
+ * Warm-Start Parallel Section LZ4 Cache (.velocache v2)
  * ========================================================================= */
+
+#define VELO_CACHE_SECTIONS 21u
+#define VELO_SEC_RAW        1u
+
+typedef struct {
+    uint64_t comp_offset;
+    uint64_t comp_size;
+    uint64_t raw_size;
+    uint32_t crc32c;
+    uint32_t flags;
+} VeloCacheSection;
 
 typedef struct {
     uint32_t magic;
@@ -938,10 +886,7 @@ typedef struct {
     uint64_t folded_slab_used; /* 0 means aliased to name_slab */
     uint32_t ext_count;
     uint32_t ext_bytes;
-    uint64_t raw_payload_size;
-    uint32_t payload_crc32c;
-    uint32_t reserved;
-    uint64_t compressed_size;
+    VeloCacheSection sections[VELO_CACHE_SECTIONS];
 } VeloCacheHeader;
 
 static int velo_mkdir_parents(const char *path) {
@@ -973,20 +918,6 @@ static int velo_write_all(int fd, const uint8_t *buf, size_t len) {
     return 0;
 }
 
-static int velo_read_all(int fd, uint8_t *buf, size_t len) {
-    size_t off = 0;
-    while (off < len) {
-        ssize_t r = read(fd, buf + off, len - off);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (r == 0) return -1;
-        off += (size_t)r;
-    }
-    return 0;
-}
-
 int velo_arena_save_cache(const VeloArena *arena, const char *cache_path, uint64_t fsevents_id) {
     if (!arena || arena->magic != VELO_ARENA_MAGIC || !cache_path || !*cache_path) return -1;
     if (velo_mkdir_parents(cache_path) != 0) return -1;
@@ -1002,128 +933,165 @@ int velo_arena_save_cache(const VeloArena *arena, const char *cache_path, uint64
     for (uint16_t i = 0; i < arena->ext_count; i++) {
         ext_bytes += sizeof(uint16_t) + strlen(arena->ext_names[i]);
     }
-
-    size_t c = (size_t)count;
-    size_t col_bytes =
-        c * sizeof(VeloNodeID) +
-        c * sizeof(uint64_t) * 7u +
-        c * sizeof(uint16_t) * 3u +
-        c * sizeof(uint32_t) +
-        c * sizeof(int64_t) * 2u +
-        c * sizeof(float) +
-        c * sizeof(int32_t) +
-        c * sizeof(uint8_t) * 2u;
-
-    size_t raw_size = col_bytes + (size_t)name_used + (size_t)folded_used + ext_bytes;
-    uint8_t *raw_buf = (uint8_t *)malloc(raw_size > 0 ? raw_size : 1u);
-    if (!raw_buf) {
-        pthread_rwlock_unlock((pthread_rwlock_t *)&arena->rwlock);
-        return -1;
-    }
-
-    uint8_t *p = raw_buf;
-    #define PACK_COL(arr, elem_sz) do { \
-        if (c > 0) { memcpy(p, (arr), c * (elem_sz)); p += c * (elem_sz); } \
-    } while (0)
-
-    PACK_COL(arena->parent_id, sizeof(VeloNodeID));
-    PACK_COL(arena->name_offset, sizeof(uint64_t));
-    PACK_COL(arena->name_len, sizeof(uint16_t));
-    PACK_COL(arena->folded_offset, sizeof(uint64_t));
-    PACK_COL(arena->folded_len, sizeof(uint16_t));
-    PACK_COL(arena->ext_id, sizeof(uint16_t));
-    PACK_COL(arena->name_bloom64, sizeof(uint64_t));
-    PACK_COL(arena->path_bloom64, sizeof(uint64_t));
-    PACK_COL(arena->flags, sizeof(uint32_t));
-    PACK_COL(arena->physical_bytes, sizeof(uint64_t));
-    PACK_COL(arena->logical_bytes, sizeof(uint64_t));
-    PACK_COL(arena->mtime_sec, sizeof(int64_t));
-    PACK_COL(arena->birthtime_sec, sizeof(int64_t));
-    PACK_COL(arena->frecency, sizeof(float));
-    PACK_COL(arena->ino, sizeof(uint64_t));
-    PACK_COL(arena->dev, sizeof(int32_t));
-    PACK_COL(arena->git_status, sizeof(uint8_t));
-    PACK_COL(arena->tag_mask, sizeof(uint8_t));
-    #undef PACK_COL
-
-    if (name_used > 0) {
-        memcpy(p, arena->name_slab.base, (size_t)name_used);
-        p += name_used;
-    }
-    if (folded_used > 0) {
-        memcpy(p, arena->folded_slab.base, (size_t)folded_used);
-        p += folded_used;
-    }
-    for (uint16_t i = 0; i < arena->ext_count; i++) {
-        uint16_t elen = (uint16_t)strlen(arena->ext_names[i]);
-        memcpy(p, &elen, sizeof(elen));
-        p += sizeof(elen);
-        if (elen > 0) {
-            memcpy(p, arena->ext_names[i], elen);
-            p += elen;
-        }
-    }
-
-    VeloCacheHeader hdr = {
-        .magic = VELO_CACHE_MAGIC,
-        .version = VELO_CACHE_VERSION,
-        .fsevents_id = fsevents_id,
-        .count = count,
-        .capacity = arena->capacity,
-        .name_slab_used = name_used,
-        .folded_slab_used = folded_used,
-        .ext_count = arena->ext_count,
-        .ext_bytes = (uint32_t)ext_bytes,
-        .raw_payload_size = (uint64_t)raw_size,
-        .payload_crc32c = velo_arena_crc32c(0u, raw_buf, raw_size),
-        .reserved = 0u,
-        .compressed_size = 0ULL
-    };
-
-    pthread_rwlock_unlock((pthread_rwlock_t *)&arena->rwlock);
-
-    size_t comp_cap = raw_size + (raw_size >> 4) + 65536u;
-    uint8_t *comp_buf = (uint8_t *)malloc(comp_cap);
-    if (!comp_buf) {
-        free(raw_buf);
-        return -1;
-    }
-
-    size_t comp_len = 0;
-    if (raw_size > 0) {
-        comp_len = compression_encode_buffer(
-            comp_buf, comp_cap, raw_buf, raw_size, NULL, COMPRESSION_LZ4
-        );
-        if (comp_len == 0) {
-            free(comp_buf);
-            free(raw_buf);
+    uint8_t *ext_buf = NULL;
+    if (ext_bytes > 0) {
+        ext_buf = (uint8_t *)malloc(ext_bytes);
+        if (!ext_buf) {
+            pthread_rwlock_unlock((pthread_rwlock_t *)&arena->rwlock);
             return -1;
         }
+        uint8_t *ep = ext_buf;
+        for (uint16_t i = 0; i < arena->ext_count; i++) {
+            uint16_t elen = (uint16_t)strlen(arena->ext_names[i]);
+            memcpy(ep, &elen, sizeof(elen));
+            ep += sizeof(elen);
+            if (elen > 0) {
+                memcpy(ep, arena->ext_names[i], elen);
+                ep += elen;
+            }
+        }
     }
-    free(raw_buf);
-    hdr.compressed_size = (uint64_t)comp_len;
+
+    size_t c = (size_t)count;
+    const void *src_ptrs[VELO_CACHE_SECTIONS] = {
+        arena->parent_id,
+        arena->name_offset,
+        arena->name_len,
+        arena->folded_offset,
+        arena->folded_len,
+        arena->ext_id,
+        arena->name_bloom64,
+        arena->path_bloom64,
+        arena->flags,
+        arena->physical_bytes,
+        arena->logical_bytes,
+        arena->mtime_sec,
+        arena->birthtime_sec,
+        arena->frecency,
+        arena->ino,
+        arena->dev,
+        arena->git_status,
+        arena->tag_mask,
+        arena->name_slab.base,
+        separate_folded ? arena->folded_slab.base : NULL,
+        ext_buf
+    };
+    size_t raw_sizes[VELO_CACHE_SECTIONS] = {
+        c * sizeof(VeloNodeID),
+        c * sizeof(uint32_t),
+        c * sizeof(uint16_t),
+        c * sizeof(uint32_t),
+        c * sizeof(uint16_t),
+        c * sizeof(uint16_t),
+        c * sizeof(uint64_t),
+        c * sizeof(uint64_t),
+        c * sizeof(uint32_t),
+        c * sizeof(uint64_t),
+        c * sizeof(uint64_t),
+        c * sizeof(int64_t),
+        c * sizeof(uint32_t),
+        c * sizeof(float),
+        c * sizeof(uint64_t),
+        c * sizeof(int32_t),
+        c * sizeof(uint8_t),
+        c * sizeof(uint8_t),
+        (size_t)name_used,
+        (size_t)folded_used,
+        ext_bytes
+    };
+
+    VeloCacheHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = VELO_CACHE_MAGIC;
+    hdr.version = VELO_CACHE_VERSION;
+    hdr.fsevents_id = fsevents_id;
+    hdr.count = count;
+    hdr.capacity = arena->capacity;
+    hdr.name_slab_used = name_used;
+    hdr.folded_slab_used = folded_used;
+    hdr.ext_count = arena->ext_count;
+    hdr.ext_bytes = (uint32_t)ext_bytes;
+
+    uint8_t *comp_bufs[VELO_CACHE_SECTIONS] = {0};
+    __block atomic_bool enc_failed = false;
+
+    const void *const *src_arr = src_ptrs;
+    const size_t *raw_arr = raw_sizes;
+    uint8_t **comp_arr = comp_bufs;
+    VeloCacheSection *sec_arr = hdr.sections;
+
+    dispatch_apply(VELO_CACHE_SECTIONS, DISPATCH_APPLY_AUTO, ^(size_t s) {
+        size_t rsz = raw_arr[s];
+        const uint8_t *src = (const uint8_t *)src_arr[s];
+        sec_arr[s].raw_size = (uint64_t)rsz;
+        if (rsz == 0 || !src) {
+            sec_arr[s].comp_size = 0;
+            sec_arr[s].crc32c = 0;
+            sec_arr[s].flags = 0;
+            return;
+        }
+        sec_arr[s].crc32c = velo_arena_crc32c(0u, src, rsz);
+
+        size_t cap = rsz + (rsz >> 4) + 4096u;
+        uint8_t *cbuf = (uint8_t *)malloc(cap);
+        if (!cbuf) {
+            atomic_store(&enc_failed, true);
+            return;
+        }
+        size_t clen = compression_encode_buffer(cbuf, cap, src, rsz, NULL, COMPRESSION_LZ4);
+        if (clen > 0 && clen < rsz) {
+            comp_arr[s] = cbuf;
+            sec_arr[s].comp_size = (uint64_t)clen;
+            sec_arr[s].flags = 0u;
+        } else {
+            /* Store uncompressed when LZ4 does not shrink */
+            memcpy(cbuf, src, rsz);
+            comp_arr[s] = cbuf;
+            sec_arr[s].comp_size = (uint64_t)rsz;
+            sec_arr[s].flags = VELO_SEC_RAW;
+        }
+    });
+
+    pthread_rwlock_unlock((pthread_rwlock_t *)&arena->rwlock);
+    free(ext_buf);
+
+    if (atomic_load(&enc_failed)) {
+        for (size_t s = 0; s < VELO_CACHE_SECTIONS; s++) free(comp_bufs[s]);
+        return -1;
+    }
+
+    uint64_t offset = sizeof(VeloCacheHeader);
+    for (size_t s = 0; s < VELO_CACHE_SECTIONS; s++) {
+        if (hdr.sections[s].comp_size > 0) {
+            hdr.sections[s].comp_offset = offset;
+            offset += hdr.sections[s].comp_size;
+        }
+    }
 
     char tmp_path[PATH_MAX];
     int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", cache_path, (int)getpid());
     if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
-        free(comp_buf);
+        for (size_t s = 0; s < VELO_CACHE_SECTIONS; s++) free(comp_bufs[s]);
         return -1;
     }
 
     int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) {
-        free(comp_buf);
+        for (size_t s = 0; s < VELO_CACHE_SECTIONS; s++) free(comp_bufs[s]);
         return -1;
     }
 
-    int rc = 0;
-    if (velo_write_all(fd, (const uint8_t *)&hdr, sizeof(hdr)) != 0 ||
-        (comp_len > 0 && velo_write_all(fd, comp_buf, comp_len) != 0) ||
-        fsync(fd) != 0) {
+    int rc = velo_write_all(fd, (const uint8_t *)&hdr, sizeof(hdr));
+    for (size_t s = 0; s < VELO_CACHE_SECTIONS && rc == 0; s++) {
+        if (hdr.sections[s].comp_size > 0 && comp_bufs[s]) {
+            rc = velo_write_all(fd, comp_bufs[s], (size_t)hdr.sections[s].comp_size);
+        }
+    }
+    if (rc == 0 && fsync(fd) != 0) {
         rc = -1;
     }
     close(fd);
-    free(comp_buf);
+    for (size_t s = 0; s < VELO_CACHE_SECTIONS; s++) free(comp_bufs[s]);
 
     if (rc == 0) {
         if (rename(tmp_path, cache_path) != 0) {
@@ -1144,135 +1112,162 @@ VeloArena *velo_arena_load_cache(const char *cache_path, uint64_t *out_fsevents_
     if (fd < 0) return NULL;
 
     struct stat st;
-    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(VeloCacheHeader)) {
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(VeloCacheHeader)) {
         close(fd);
         return NULL;
     }
+    size_t file_size = (size_t)st.st_size;
+
+    uint8_t *mapped = (uint8_t *)mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mapped == MAP_FAILED) return NULL;
 
     VeloCacheHeader hdr;
-    if (velo_read_all(fd, (uint8_t *)&hdr, sizeof(hdr)) != 0) {
-        close(fd);
+    memcpy(&hdr, mapped, sizeof(hdr));
+
+    if (hdr.magic != VELO_CACHE_MAGIC ||
+        hdr.version != VELO_CACHE_VERSION ||
+        hdr.count > hdr.capacity) {
+        munmap(mapped, file_size);
         return NULL;
     }
 
-    if (hdr.magic != VELO_CACHE_MAGIC || hdr.version != VELO_CACHE_VERSION) {
-        close(fd);
-        return NULL;
-    }
+    size_t c = (size_t)hdr.count;
+    size_t expected_raw[VELO_CACHE_SECTIONS] = {
+        c * sizeof(VeloNodeID),
+        c * sizeof(uint32_t),
+        c * sizeof(uint16_t),
+        c * sizeof(uint32_t),
+        c * sizeof(uint16_t),
+        c * sizeof(uint16_t),
+        c * sizeof(uint64_t),
+        c * sizeof(uint64_t),
+        c * sizeof(uint32_t),
+        c * sizeof(uint64_t),
+        c * sizeof(uint64_t),
+        c * sizeof(int64_t),
+        c * sizeof(uint32_t),
+        c * sizeof(float),
+        c * sizeof(uint64_t),
+        c * sizeof(int32_t),
+        c * sizeof(uint8_t),
+        c * sizeof(uint8_t),
+        (size_t)hdr.name_slab_used,
+        (size_t)hdr.folded_slab_used,
+        (size_t)hdr.ext_bytes
+    };
 
-    if ((uint64_t)st.st_size != sizeof(VeloCacheHeader) + (uint64_t)hdr.compressed_size) {
-        close(fd);
-        return NULL;
-    }
-
-    size_t raw_size = (size_t)hdr.raw_payload_size;
-    uint8_t *raw_buf = (uint8_t *)malloc(raw_size > 0 ? raw_size : 1u);
-    if (!raw_buf) {
-        close(fd);
-        return NULL;
-    }
-
-    if (hdr.compressed_size > 0) {
-        uint8_t *comp_buf = (uint8_t *)malloc(hdr.compressed_size);
-        if (!comp_buf) {
-            free(raw_buf);
-            close(fd);
+    for (size_t s = 0; s < VELO_CACHE_SECTIONS; s++) {
+        const VeloCacheSection *sec = &hdr.sections[s];
+        if (sec->raw_size != (uint64_t)expected_raw[s]) {
+            munmap(mapped, file_size);
             return NULL;
         }
-        if (velo_read_all(fd, comp_buf, hdr.compressed_size) != 0) {
-            free(comp_buf);
-            free(raw_buf);
-            close(fd);
+        if (sec->comp_size > 0) {
+            if (sec->comp_offset < sizeof(VeloCacheHeader) ||
+                sec->comp_offset > (uint64_t)file_size ||
+                sec->comp_size > (uint64_t)file_size - sec->comp_offset) {
+                munmap(mapped, file_size);
+                return NULL;
+            }
+        } else if (sec->raw_size > 0) {
+            munmap(mapped, file_size);
             return NULL;
         }
-        size_t decoded = compression_decode_buffer(
-            raw_buf, raw_size, comp_buf, hdr.compressed_size, NULL, COMPRESSION_LZ4
-        );
-        free(comp_buf);
-        if (decoded != raw_size) {
-            free(raw_buf);
-            close(fd);
-            return NULL;
-        }
-    }
-    close(fd);
-
-    if (velo_arena_crc32c(0u, raw_buf, raw_size) != hdr.payload_crc32c) {
-        free(raw_buf);
-        return NULL;
     }
 
     uint32_t cap = hdr.capacity > hdr.count ? hdr.capacity : hdr.count;
     VeloArena *arena = velo_arena_create(cap > 64u ? cap : 64u);
     if (!arena) {
-        free(raw_buf);
+        munmap(mapped, file_size);
         return NULL;
     }
-
-    size_t c = (size_t)hdr.count;
-    size_t expected_cols =
-        c * sizeof(VeloNodeID) +
-        c * sizeof(uint64_t) * 7u +
-        c * sizeof(uint16_t) * 3u +
-        c * sizeof(uint32_t) +
-        c * sizeof(int64_t) * 2u +
-        c * sizeof(float) +
-        c * sizeof(int32_t) +
-        c * sizeof(uint8_t) * 2u;
-
-    if (raw_size < expected_cols + (size_t)hdr.name_slab_used + (size_t)hdr.folded_slab_used + (size_t)hdr.ext_bytes) {
-        velo_arena_destroy(arena);
-        free(raw_buf);
-        return NULL;
-    }
-
-    const uint8_t *p = raw_buf;
-    #define UNPACK_COL(arr, elem_sz) do { \
-        if (c > 0) { memcpy((arr), p, c * (elem_sz)); p += c * (elem_sz); } \
-    } while (0)
-
-    UNPACK_COL(arena->parent_id, sizeof(VeloNodeID));
-    UNPACK_COL(arena->name_offset, sizeof(uint64_t));
-    UNPACK_COL(arena->name_len, sizeof(uint16_t));
-    UNPACK_COL(arena->folded_offset, sizeof(uint64_t));
-    UNPACK_COL(arena->folded_len, sizeof(uint16_t));
-    UNPACK_COL(arena->ext_id, sizeof(uint16_t));
-    UNPACK_COL(arena->name_bloom64, sizeof(uint64_t));
-    UNPACK_COL(arena->path_bloom64, sizeof(uint64_t));
-    UNPACK_COL(arena->flags, sizeof(uint32_t));
-    UNPACK_COL(arena->physical_bytes, sizeof(uint64_t));
-    UNPACK_COL(arena->logical_bytes, sizeof(uint64_t));
-    UNPACK_COL(arena->mtime_sec, sizeof(int64_t));
-    UNPACK_COL(arena->birthtime_sec, sizeof(int64_t));
-    UNPACK_COL(arena->frecency, sizeof(float));
-    UNPACK_COL(arena->ino, sizeof(uint64_t));
-    UNPACK_COL(arena->dev, sizeof(int32_t));
-    UNPACK_COL(arena->git_status, sizeof(uint8_t));
-    UNPACK_COL(arena->tag_mask, sizeof(uint8_t));
-    #undef UNPACK_COL
 
     if (hdr.name_slab_used > 0) {
         if (velo_slab_ensure(&arena->name_slab, (size_t)hdr.name_slab_used) != 0) {
             velo_arena_destroy(arena);
-            free(raw_buf);
+            munmap(mapped, file_size);
             return NULL;
         }
-        memcpy(arena->name_slab.base, p, (size_t)hdr.name_slab_used);
         arena->name_slab.used = (size_t)hdr.name_slab_used;
-        p += hdr.name_slab_used;
     }
-
     if (hdr.folded_slab_used > 0) {
         if (velo_slab_init(&arena->folded_slab, (size_t)hdr.folded_slab_used) != 0) {
             velo_arena_destroy(arena);
-            free(raw_buf);
+            munmap(mapped, file_size);
             return NULL;
         }
-        memcpy(arena->folded_slab.base, p, (size_t)hdr.folded_slab_used);
         arena->folded_slab.used = (size_t)hdr.folded_slab_used;
-        p += hdr.folded_slab_used;
     } else {
         arena->folded_slab = arena->name_slab;
+    }
+
+    uint8_t *ext_raw = NULL;
+    if (hdr.ext_bytes > 0) {
+        ext_raw = (uint8_t *)malloc((size_t)hdr.ext_bytes);
+        if (!ext_raw) {
+            velo_arena_destroy(arena);
+            munmap(mapped, file_size);
+            return NULL;
+        }
+    }
+
+    void *dst_ptrs[VELO_CACHE_SECTIONS] = {
+        arena->parent_id,
+        arena->name_offset,
+        arena->name_len,
+        arena->folded_offset,
+        arena->folded_len,
+        arena->ext_id,
+        arena->name_bloom64,
+        arena->path_bloom64,
+        arena->flags,
+        arena->physical_bytes,
+        arena->logical_bytes,
+        arena->mtime_sec,
+        arena->birthtime_sec,
+        arena->frecency,
+        arena->ino,
+        arena->dev,
+        arena->git_status,
+        arena->tag_mask,
+        arena->name_slab.base,
+        (hdr.folded_slab_used > 0) ? arena->folded_slab.base : NULL,
+        ext_raw
+    };
+
+    __block atomic_bool dec_failed = false;
+    const VeloCacheSection *sec_arr = hdr.sections;
+    void *const *dst_arr = dst_ptrs;
+
+    dispatch_apply(VELO_CACHE_SECTIONS, DISPATCH_APPLY_AUTO, ^(size_t s) {
+        const VeloCacheSection *sec = &sec_arr[s];
+        uint8_t *dst = (uint8_t *)dst_arr[s];
+        if (sec->raw_size == 0 || !dst) return;
+
+        const uint8_t *src = mapped + sec->comp_offset;
+        if (sec->flags & VELO_SEC_RAW) {
+            memcpy(dst, src, (size_t)sec->raw_size);
+        } else {
+            size_t decoded = compression_decode_buffer(
+                dst, (size_t)sec->raw_size, src, (size_t)sec->comp_size, NULL, COMPRESSION_LZ4
+            );
+            if (decoded != (size_t)sec->raw_size) {
+                atomic_store(&dec_failed, true);
+                return;
+            }
+        }
+        if (velo_arena_crc32c(0u, dst, (size_t)sec->raw_size) != sec->crc32c) {
+            atomic_store(&dec_failed, true);
+        }
+    });
+
+    munmap(mapped, file_size);
+
+    if (atomic_load(&dec_failed)) {
+        free(ext_raw);
+        velo_arena_destroy(arena);
+        return NULL;
     }
 
     /* Restore interned extensions */
@@ -1283,40 +1278,46 @@ VeloArena *velo_arena_load_cache(const char *cache_path, uint64_t *out_fsevents_
     if (hdr.ext_count > arena->ext_cap) {
         char **narr = (char **)realloc(arena->ext_names, (size_t)hdr.ext_count * sizeof(char *));
         if (!narr) {
+            free(ext_raw);
             velo_arena_destroy(arena);
-            free(raw_buf);
             return NULL;
         }
         arena->ext_names = narr;
         arena->ext_cap = (uint16_t)hdr.ext_count;
     }
 
+    const uint8_t *ep = ext_raw;
+    const uint8_t *ep_end = ext_raw ? (ext_raw + hdr.ext_bytes) : NULL;
     for (uint32_t i = 0; i < hdr.ext_count; i++) {
+        if (!ep || ep + sizeof(uint16_t) > ep_end) {
+            free(ext_raw);
+            velo_arena_destroy(arena);
+            return NULL;
+        }
         uint16_t elen = 0;
-        memcpy(&elen, p, sizeof(elen));
-        p += sizeof(elen);
+        memcpy(&elen, ep, sizeof(elen));
+        ep += sizeof(elen);
+        if (ep + elen > ep_end) {
+            free(ext_raw);
+            velo_arena_destroy(arena);
+            return NULL;
+        }
         char *s = (char *)malloc((size_t)elen + 1u);
         if (!s) {
+            free(ext_raw);
             velo_arena_destroy(arena);
-            free(raw_buf);
             return NULL;
         }
         if (elen > 0) {
-            memcpy(s, p, elen);
-            p += elen;
+            memcpy(s, ep, elen);
+            ep += elen;
         }
         s[elen] = '\0';
         arena->ext_names[arena->ext_count++] = s;
     }
 
-    free(raw_buf);
-
+    free(ext_raw);
     arena->count = hdr.count;
-    for (uint32_t i = 0; i < hdr.count; i++) {
-        if (arena->ino[i] != 0) {
-            (void)velo_ino_insert(arena, arena->dev[i], arena->ino[i], i);
-        }
-    }
 
     if (out_fsevents_id) {
         *out_fsevents_id = hdr.fsevents_id;

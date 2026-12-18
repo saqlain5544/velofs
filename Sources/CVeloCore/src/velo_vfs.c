@@ -218,48 +218,40 @@ bool velo_is_local_mount(const char *path, int *out_errno) {
  * 2. getattrlistbulk(2) High-Throughput Directory Loader
  * ========================================================================= */
 
-#define VELO_BULK_BUF_SIZE 262144u
+#define VELO_BULK_BUF_SIZE 524288u
 
 static int velo_listing_append_entry(
     VeloDirListing *listing,
+    size_t *pool_cap,
     const char *name,
     uint16_t name_len,
     const VeloDirEntry *tmpl
 ) {
     if (listing->count >= listing->capacity) {
-        size_t new_cap = listing->capacity ? listing->capacity * 2u : 128u;
+        size_t new_cap = listing->capacity ? listing->capacity * 2u : 1024u;
         VeloDirEntry *ne = (VeloDirEntry *)realloc(listing->entries, new_cap * sizeof(VeloDirEntry));
         if (!ne) return -1;
         listing->entries = ne;
         listing->capacity = new_cap;
     }
 
-    size_t pool_cap = listing->string_pool ? listing->string_pool_used : 0;
-    /* Keep track of allocated pool capacity locally via next power of two, or store in slack */
     size_t needed = listing->string_pool_used + (size_t)name_len + 1u;
-    if (!listing->string_pool || needed > pool_cap) {
-        size_t alloc_sz = 4096u;
+    if (!listing->string_pool || needed > *pool_cap) {
+        size_t alloc_sz = *pool_cap ? *pool_cap : 32768u;
         while (alloc_sz < needed) {
             alloc_sz *= 2u;
         }
-        /* Realloc only if we need more than current rounded capacity */
-        size_t cur_alloc = 0;
-        if (listing->string_pool) {
-            cur_alloc = 4096u;
-            while (cur_alloc < listing->string_pool_used) cur_alloc *= 2u;
-        }
-        if (!listing->string_pool || needed > cur_alloc) {
-            char *old_pool = listing->string_pool;
-            char *np = (char *)realloc(old_pool, alloc_sz);
-            if (!np) return -1;
-            if (old_pool && np != old_pool) {
-                for (size_t i = 0; i < listing->count; i++) {
-                    size_t off = (size_t)(listing->entries[i].name - old_pool);
-                    listing->entries[i].name = np + off;
-                }
+        char *old_pool = listing->string_pool;
+        char *np = (char *)realloc(old_pool, alloc_sz);
+        if (!np) return -1;
+        if (old_pool && np != old_pool) {
+            for (size_t i = 0; i < listing->count; i++) {
+                size_t off = (size_t)(listing->entries[i].name - old_pool);
+                listing->entries[i].name = np + off;
             }
-            listing->string_pool = np;
         }
+        listing->string_pool = np;
+        *pool_cap = alloc_sz;
     }
 
     size_t name_off = listing->string_pool_used;
@@ -285,12 +277,27 @@ static int velo_list_dir_bulk_sync(const char *dir_path, bool include_hidden, Ve
         return -1;
     }
 
-    uint8_t *buf = (uint8_t *)malloc(VELO_BULK_BUF_SIZE);
+    uint8_t *buf = (uint8_t *)aligned_alloc(64u, VELO_BULK_BUF_SIZE);
     if (!buf) {
         out_listing->error_code = ENOMEM;
         close(fd);
         return -1;
     }
+
+    size_t pool_cap = 32768u;
+    out_listing->entries = (VeloDirEntry *)malloc(1024u * sizeof(VeloDirEntry));
+    out_listing->string_pool = (char *)malloc(pool_cap);
+    if (!out_listing->entries || !out_listing->string_pool) {
+        free(out_listing->entries);
+        free(out_listing->string_pool);
+        out_listing->entries = NULL;
+        out_listing->string_pool = NULL;
+        out_listing->error_code = ENOMEM;
+        free(buf);
+        close(fd);
+        return -1;
+    }
+    out_listing->capacity = 1024u;
 
     struct attrlist attrList;
     memset(&attrList, 0, sizeof(attrList));
@@ -311,7 +318,6 @@ static int velo_list_dir_bulk_sync(const char *dir_path, bool include_hidden, Ve
     attrList.dirattr = ATTR_DIR_LINKCOUNT;
     attrList.fileattr =
         ATTR_FILE_LINKCOUNT |
-        ATTR_FILE_TOTALSIZE |
         ATTR_FILE_ALLOCSIZE |
         ATTR_FILE_DATALENGTH;
 
@@ -445,12 +451,6 @@ static int velo_list_dir_bulk_sync(const char *dir_path, bool include_hidden, Ve
                 field += sizeof(file_nlink);
             }
 
-            off_t total_size = 0;
-            if (ret_attrs.fileattr & ATTR_FILE_TOTALSIZE) {
-                memcpy(&total_size, field, sizeof(total_size));
-                field += sizeof(total_size);
-            }
-
             off_t alloc_size = 0;
             if (ret_attrs.fileattr & ATTR_FILE_ALLOCSIZE) {
                 memcpy(&alloc_size, field, sizeof(alloc_size));
@@ -503,8 +503,7 @@ static int velo_list_dir_bulk_sync(const char *dir_path, bool include_hidden, Ve
             if (bsd_flags & SF_DATALESS) flags |= VELO_FLAG_DATALESS;
             if (accessmask & (S_IXUSR | S_IXGRP | S_IXOTH)) flags |= VELO_FLAG_EXECUTABLE;
 
-            uint64_t logical = (total_size > 0) ? (uint64_t)total_size
-                                                : ((data_length > 0) ? (uint64_t)data_length : 0ULL);
+            uint64_t logical = (data_length > 0) ? (uint64_t)data_length : 0ULL;
             uint64_t physical = (alloc_size > 0) ? (uint64_t)alloc_size : 0ULL;
 
             VeloDirEntry tmpl = {
@@ -525,7 +524,7 @@ static int velo_list_dir_bulk_sync(const char *dir_path, bool include_hidden, Ve
                 .nlink = nlink
             };
 
-            if (velo_listing_append_entry(out_listing, name_ptr, name_len, &tmpl) != 0) {
+            if (velo_listing_append_entry(out_listing, &pool_cap, name_ptr, name_len, &tmpl) != 0) {
                 out_listing->error_code = ENOMEM;
                 result = -1;
                 break;

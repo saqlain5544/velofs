@@ -88,179 +88,118 @@ size_t velo_stage1_scalar(
     return count;
 }
 
-static size_t velo_stage1_neon_range(
-    const uint64_t *path_blooms,
-    const uint32_t *flags,
-    uint32_t start,
-    uint32_t end,
-    uint64_t query_mask,
-    uint32_t *out_indices,
-    size_t out_cap
+static inline bool velo_is_subsequence_fast(
+    const char *cand,
+    size_t cand_len,
+    const char *pat,
+    size_t pat_len,
+    bool case_sensitive
 ) {
-    size_t count = 0;
-    uint32_t i = start;
-
-    uint64x2_t qmask = vdupq_n_u64(query_mask);
-    uint32x4_t tomb = vdupq_n_u32(VELO_FLAG_TOMBSTONE);
-
-    while (i + 8u <= end) {
-        uint64x2_t b0 = vld1q_u64(path_blooms + i);
-        uint64x2_t b1 = vld1q_u64(path_blooms + i + 2);
-        uint64x2_t b2 = vld1q_u64(path_blooms + i + 4);
-        uint64x2_t b3 = vld1q_u64(path_blooms + i + 6);
-
-        uint64x2_t m0 = vceqq_u64(vandq_u64(b0, qmask), qmask);
-        uint64x2_t m1 = vceqq_u64(vandq_u64(b1, qmask), qmask);
-        uint64x2_t m2 = vceqq_u64(vandq_u64(b2, qmask), qmask);
-        uint64x2_t m3 = vceqq_u64(vandq_u64(b3, qmask), qmask);
-
-        uint64x2_t any = vorrq_u64(vorrq_u64(m0, m1), vorrq_u64(m2, m3));
-        if (vmaxvq_u32(vreinterpretq_u32_u64(any)) != 0u) {
-            uint32x4_t f0 = vld1q_u32(flags + i);
-            uint32x4_t f1 = vld1q_u32(flags + i + 4);
-            uint32x4_t alive0 = vmvnq_u32(vtstq_u32(f0, tomb));
-            uint32x4_t alive1 = vmvnq_u32(vtstq_u32(f1, tomb));
-
-            uint64_t hits[8] = {
-                vgetq_lane_u64(m0, 0) & (uint64_t)vgetq_lane_u32(alive0, 0),
-                vgetq_lane_u64(m0, 1) & (uint64_t)vgetq_lane_u32(alive0, 1),
-                vgetq_lane_u64(m1, 0) & (uint64_t)vgetq_lane_u32(alive0, 2),
-                vgetq_lane_u64(m1, 1) & (uint64_t)vgetq_lane_u32(alive0, 3),
-                vgetq_lane_u64(m2, 0) & (uint64_t)vgetq_lane_u32(alive1, 0),
-                vgetq_lane_u64(m2, 1) & (uint64_t)vgetq_lane_u32(alive1, 1),
-                vgetq_lane_u64(m3, 0) & (uint64_t)vgetq_lane_u32(alive1, 2),
-                vgetq_lane_u64(m3, 1) & (uint64_t)vgetq_lane_u32(alive1, 3)
-            };
-
-            for (uint32_t k = 0; k < 8u; k++) {
-                if (hits[k] != 0u) {
-                    if (out_indices != NULL) {
-                        if (count < out_cap) {
-                            out_indices[count++] = i + k;
-                        } else {
-                            return count;
-                        }
-                    } else {
-                        count++;
-                    }
-                }
+    if (pat_len == 0u) return true;
+    if (!cand || cand_len < pat_len) return false;
+    size_t pi = 0u;
+    if (case_sensitive) {
+        uint8_t p = (uint8_t)pat[0];
+        for (size_t ci = 0u; ci < cand_len; ci++) {
+            if ((uint8_t)cand[ci] == p) {
+                pi++;
+                if (pi == pat_len) return true;
+                p = (uint8_t)pat[pi];
             }
         }
-        i += 8u;
-    }
-
-    for (; i < end; i++) {
-        if ((flags[i] & VELO_FLAG_TOMBSTONE) == 0u &&
-            (path_blooms[i] & query_mask) == query_mask) {
-            if (out_indices != NULL) {
-                if (count < out_cap) {
-                    out_indices[count++] = i;
-                } else {
-                    break;
-                }
-            } else {
-                count++;
+    } else {
+        uint8_t p = (uint8_t)velo_ascii_lower(pat[0]);
+        for (size_t ci = 0u; ci < cand_len; ci++) {
+            if ((uint8_t)velo_ascii_lower(cand[ci]) == p) {
+                pi++;
+                if (pi == pat_len) return true;
+                p = (uint8_t)velo_ascii_lower(pat[pi]);
             }
         }
     }
-
-    return count;
+    return false;
 }
 
-typedef struct {
-    const uint64_t *path_blooms;
-    const uint32_t *flags;
-    uint32_t        node_count;
-    uint64_t        query_mask;
-    uint32_t        num_chunks;
-    uint32_t      **chunk_bufs;
-    size_t         *chunk_counts;
-} VeloStage1Ctx;
-
-static size_t velo_stage1_neon(
-    const uint64_t *path_blooms,
-    const uint32_t *flags,
-    uint32_t node_count,
-    uint64_t query_mask,
-    uint32_t *out_indices,
-    size_t out_cap
+static size_t velo_build_path_unlocked(
+    const VeloArena *arena,
+    VeloNodeID node_id,
+    char *out_buf,
+    size_t buf_cap
 ) {
-    if (!path_blooms || !flags || node_count == 0) {
-        return 0;
+    if (node_id >= arena->count || buf_cap == 0u) {
+        if (out_buf && buf_cap > 0u) out_buf[0] = '\0';
+        return 0u;
     }
 
-    if (node_count < 16384u || out_indices == NULL) {
-        return velo_stage1_neon_range(
-            path_blooms, flags, 0, node_count, query_mask, out_indices, out_cap);
+    VeloNodeID chain[512];
+    size_t depth = 0u;
+    VeloNodeID cur = node_id;
+
+    while (cur < arena->count && depth < 512u) {
+        chain[depth++] = cur;
+        VeloNodeID p = arena->parent_id[cur];
+        if (p == VELO_NODE_INVALID || p == cur) break;
+        cur = p;
     }
 
-    const uint32_t num_chunks = 8u;
-    uint32_t *chunk_bufs[8] = {0};
-    size_t chunk_counts[8] = {0};
+    size_t pos = 0u;
+    for (size_t idx = depth; idx > 0u; idx--) {
+        VeloNodeID nid = chain[idx - 1u];
+        const char *seg = arena->name_slab.base + arena->name_offset[nid];
+        uint16_t slen = arena->name_len[nid];
+        if (slen == 0u) continue;
 
-    uint32_t base_chunk = (node_count / num_chunks) & ~7u;
-    if (base_chunk == 0) base_chunk = node_count / num_chunks;
-
-    bool alloc_ok = true;
-    for (uint32_t c = 0; c < num_chunks; c++) {
-        uint32_t start = c * base_chunk;
-        uint32_t end = (c + 1u == num_chunks) ? node_count : (start + base_chunk);
-        uint32_t len = (end > start) ? (end - start) : 0u;
-        if (len > 0u) {
-            chunk_bufs[c] = (uint32_t *)malloc((size_t)len * sizeof(uint32_t));
-            if (!chunk_bufs[c]) {
-                alloc_ok = false;
+        if (pos > 0u && out_buf[pos - 1u] != '/' && seg[0] != '/') {
+            if (pos + 1u < buf_cap) {
+                out_buf[pos++] = '/';
+            } else {
                 break;
             }
         }
-    }
-
-    if (!alloc_ok) {
-        for (uint32_t c = 0; c < num_chunks; c++) free(chunk_bufs[c]);
-        return velo_stage1_neon_range(
-            path_blooms, flags, 0, node_count, query_mask, out_indices, out_cap);
-    }
-
-    VeloStage1Ctx ctx = {
-        .path_blooms = path_blooms,
-        .flags = flags,
-        .node_count = node_count,
-        .query_mask = query_mask,
-        .num_chunks = num_chunks,
-        .chunk_bufs = chunk_bufs,
-        .chunk_counts = chunk_counts
-    };
-
-    dispatch_apply(num_chunks, DISPATCH_APPLY_AUTO, ^(size_t c) {
-        uint32_t start = (uint32_t)c * base_chunk;
-        uint32_t end = ((uint32_t)c + 1u == ctx.num_chunks) ? ctx.node_count : (start + base_chunk);
-        if (end > start) {
-            ctx.chunk_counts[c] = velo_stage1_neon_range(
-                ctx.path_blooms,
-                ctx.flags,
-                start,
-                end,
-                ctx.query_mask,
-                ctx.chunk_bufs[c],
-                (size_t)(end - start)
-            );
+        size_t avail = buf_cap - 1u - pos;
+        size_t copy_n = (slen < avail) ? slen : avail;
+        if (copy_n > 0u) {
+            memcpy(out_buf + pos, seg, copy_n);
+            pos += copy_n;
         }
-    });
-
-    size_t total = 0;
-    for (uint32_t c = 0; c < num_chunks; c++) {
-        size_t n = chunk_counts[c];
-        if (n > 0 && total < out_cap) {
-            size_t to_copy = n;
-            if (total + to_copy > out_cap) {
-                to_copy = out_cap - total;
-            }
-            memcpy(out_indices + total, chunk_bufs[c], to_copy * sizeof(uint32_t));
-            total += to_copy;
-        }
-        free(chunk_bufs[c]);
+        if (copy_n < slen) break;
     }
-    return total;
+
+    out_buf[pos] = '\0';
+    return pos;
+}
+
+static inline bool velo_node_in_scope_fast(
+    const VeloArena *arena,
+    VeloNodeID node_id,
+    VeloNodeID scope_parent_id,
+    VeloNodeID *cached_pid,
+    bool *cached_ok
+) {
+    if (scope_parent_id == VELO_NODE_INVALID) return true;
+    if (node_id == scope_parent_id) return true;
+    VeloNodeID pid = arena->parent_id[node_id];
+    if (pid == scope_parent_id) return true;
+    if (pid != VELO_NODE_INVALID && pid == *cached_pid) {
+        return *cached_ok;
+    }
+
+    VeloNodeID cur = pid;
+    size_t steps = 0u;
+    bool in_scope = false;
+    while (cur != VELO_NODE_INVALID && cur < arena->count && steps < 512u) {
+        if (cur == scope_parent_id) {
+            in_scope = true;
+            break;
+        }
+        VeloNodeID p = arena->parent_id[cur];
+        if (p == cur) break;
+        cur = p;
+        steps++;
+    }
+    *cached_pid = pid;
+    *cached_ok = in_scope;
+    return in_scope;
 }
 
 /* =========================================================================
@@ -813,45 +752,6 @@ static bool velo_match_tag(uint8_t tag_mask, const char *tag_filter) {
     return tag_mask != 0;
 }
 
-static bool velo_node_in_scope(
-    const VeloArena *arena,
-    VeloNodeID node_id,
-    VeloNodeID scope_parent_id,
-    uint8_t *scope_cache
-) {
-    if (scope_parent_id == VELO_NODE_INVALID) return true;
-    if (node_id == scope_parent_id) return true;
-    if (scope_cache[node_id] != 0) {
-        return scope_cache[node_id] == 2u;
-    }
-
-    VeloNodeID chain[256];
-    size_t chain_len = 0;
-    VeloNodeID cur = node_id;
-    bool in_scope = false;
-
-    while (cur != VELO_NODE_INVALID && cur < arena->count && chain_len < 256u) {
-        if (cur == scope_parent_id) {
-            in_scope = true;
-            break;
-        }
-        if (scope_cache[cur] != 0) {
-            in_scope = (scope_cache[cur] == 2u);
-            break;
-        }
-        chain[chain_len++] = cur;
-        VeloNodeID parent = arena->parent_id[cur];
-        if (parent == cur) break;
-        cur = parent;
-    }
-
-    uint8_t mark = in_scope ? 2u : 1u;
-    for (size_t i = 0; i < chain_len; i++) {
-        scope_cache[chain[i]] = mark;
-    }
-    return in_scope;
-}
-
 static bool velo_passes_filters(
     const VeloArena *arena,
     VeloNodeID id,
@@ -1045,25 +945,32 @@ static bool velo_atom_matches_node(
     size_t len_to_use = check_raw_first ? raw_len : folded_len;
 
     if (atom->mode == VELO_ATOM_FUZZY) {
-        int32_t s = velo_sw_score_scalar(
-            name_to_use, len_to_use, pat, pat_len, case_sensitive, true,
-            out_positions, out_pos_count);
-        if (s != VELO_SW_NO_MATCH) {
-            if (out_score) *out_score = s;
-            return true;
+        if (velo_is_subsequence_fast(name_to_use, len_to_use, pat, pat_len, case_sensitive)) {
+            int32_t s = velo_sw_score_scalar(
+                name_to_use, len_to_use, pat, pat_len, case_sensitive, true,
+                out_positions, out_pos_count);
+            if (s != VELO_SW_NO_MATCH) {
+                if (out_score) *out_score = s;
+                return true;
+            }
         }
         /* Try full path if pattern wasn't solely in basename */
         char path_buf[2048];
-        size_t plen = velo_arena_get_path(arena, id, path_buf, sizeof(path_buf));
+        size_t plen = velo_build_path_unlocked(arena, id, path_buf, sizeof(path_buf));
         if (plen > 0) {
+            int32_t s = VELO_SW_NO_MATCH;
             if (!case_sensitive && !velo_is_ascii_only(path_buf, plen)) {
                 char fold_path[2048];
                 size_t fplen = velo_fold_nfc_utf8(path_buf, plen, fold_path, sizeof(fold_path));
-                s = velo_sw_score_scalar(
-                    fold_path, fplen, pat, pat_len, false, false, NULL, NULL);
+                if (velo_is_subsequence_fast(fold_path, fplen, pat, pat_len, false)) {
+                    s = velo_sw_score_scalar(
+                        fold_path, fplen, pat, pat_len, false, false, NULL, NULL);
+                }
             } else {
-                s = velo_sw_score_scalar(
-                    path_buf, plen, pat, pat_len, case_sensitive, false, NULL, NULL);
+                if (velo_is_subsequence_fast(path_buf, plen, pat, pat_len, case_sensitive)) {
+                    s = velo_sw_score_scalar(
+                        path_buf, plen, pat, pat_len, case_sensitive, false, NULL, NULL);
+                }
             }
             if (s != VELO_SW_NO_MATCH) {
                 if (out_pos_count) *out_pos_count = 0;
@@ -1091,7 +998,7 @@ static bool velo_atom_matches_node(
 
     if (atom->mode == VELO_ATOM_EXACT) {
         char path_buf[2048];
-        size_t plen = velo_arena_get_path(arena, id, path_buf, sizeof(path_buf));
+        size_t plen = velo_build_path_unlocked(arena, id, path_buf, sizeof(path_buf));
         if (plen > 0) {
             if (!case_sensitive && !velo_is_ascii_only(path_buf, plen)) {
                 char fold_path[2048];
@@ -1113,147 +1020,345 @@ static bool velo_atom_matches_node(
     return false;
 }
 
-static void velo_score_survivor_range(
+static inline void velo_push_scored_node(
     const VeloArena *arena,
     const VeloParsedQuery *query,
-    const uint32_t *survivors,
-    size_t start,
-    size_t end,
+    VeloNodeID id,
+    int32_t prim_score,
     size_t primary_fuzzy_idx,
+    bool case_sens,
+    bool typo_tol,
     VeloHeapItem *heap,
     size_t *heap_count,
     size_t max_results
 ) {
+    int32_t total = prim_score;
+    size_t atom_count = query ? query->atom_count : 0u;
+    for (size_t a = 0u; a < atom_count; a++) {
+        if (a == primary_fuzzy_idx || query->atoms[a].negated) continue;
+        int32_t s = 0;
+        if (!velo_atom_matches_node(
+                arena, id, &query->atoms[a], case_sens, typo_tol, &s, NULL, NULL)) {
+            return;
+        }
+        total += s;
+    }
+
+    float frec = arena->frecency[id];
+    if (frec < 0.0f) frec = 0.0f;
+    float fboost = frec * 4.0f;
+    if (fboost > 32.0f) fboost = 32.0f;
+    total += (int32_t)fboost;
+
+    velo_heap_push(heap, heap_count, max_results, (VeloHeapItem){
+        .node_id = id,
+        .score = total,
+        .name_len = arena->name_len[id]
+    });
+}
+
+static void velo_flush_neon_batch(
+    const VeloArena *arena,
+    const VeloParsedQuery *query,
+    const VeloNodeID batch_ids[8],
+    const char *const batch_cands[8],
+    const uint16_t batch_lens[8],
+    size_t batch_n,
+    const char *prim_pat,
+    size_t prim_pat_len,
+    size_t primary_fuzzy_idx,
+    bool case_sens,
+    VeloHeapItem *heap,
+    size_t *heap_count,
+    size_t max_results
+) {
+    if (batch_n == 0u) return;
+
+    const char *cands[8] = {NULL};
+    uint16_t clens[8] = {0};
+    for (size_t k = 0u; k < batch_n; k++) {
+        cands[k] = batch_cands[k];
+        clens[k] = batch_lens[k];
+    }
+
+    int32_t batch_scores[8];
+    velo_sw_score_neon_batch8(cands, clens, prim_pat, prim_pat_len, case_sens, batch_scores);
+
+    for (size_t k = 0u; k < batch_n; k++) {
+        int32_t s = batch_scores[k];
+        if (s != VELO_SW_NO_MATCH) {
+            velo_push_scored_node(
+                arena, query, batch_ids[k], s + VELO_SW_BASENAME_BOOST,
+                primary_fuzzy_idx, case_sens, false, heap, heap_count, max_results);
+        }
+    }
+}
+
+static size_t velo_fused_search_range(
+    const VeloArena *arena,
+    const VeloParsedQuery *query,
+    VeloNodeID scope_parent_id,
+    uint32_t start,
+    uint32_t end,
+    uint64_t query_mask,
+    size_t primary_fuzzy_idx,
+    const char *prim_pat,
+    size_t prim_pat_len,
+    uint64_t prim_bloom,
+    VeloHeapItem *heap,
+    size_t *heap_count,
+    size_t max_results
+) {
+    const uint64_t *path_blooms = arena->path_bloom64;
+    const uint32_t *flags = arena->flags;
+    const uint64_t *name_blooms = arena->name_bloom64;
     bool case_sens = query ? query->smart_case_sensitive : false;
     bool typo_tol = query ? query->typo_tolerance : false;
-    size_t atom_count = query ? query->atom_count : 0;
+    size_t atom_count = query ? query->atom_count : 0u;
+    bool fast_primary = (primary_fuzzy_idx != SIZE_MAX && !typo_tol && prim_pat != NULL);
 
-    if (primary_fuzzy_idx == SIZE_MAX) {
-        for (size_t idx = start; idx < end; idx++) {
-            VeloNodeID id = survivors[idx];
-            bool ok = true;
-            int32_t total = 0;
+    VeloNodeID scope_cached_pid = VELO_NODE_INVALID;
+    bool scope_cached_ok = false;
 
-            for (size_t a = 0; a < atom_count; a++) {
-                const VeloQueryAtom *atom = &query->atoms[a];
-                if (atom->negated) {
-                    if (velo_atom_matches_node(arena, id, atom, case_sens, false, NULL, NULL, NULL)) {
-                        ok = false;
-                        break;
-                    }
-                } else {
-                    int32_t s = 0;
-                    if (!velo_atom_matches_node(arena, id, atom, case_sens, typo_tol, &s, NULL, NULL)) {
-                        ok = false;
-                        break;
-                    }
-                    total += s;
-                }
-            }
-            if (!ok) continue;
+    VeloNodeID path_cached_pid = VELO_NODE_INVALID;
+    char path_cached_dir[2048];
+    size_t path_cached_len = 0u;
 
-            float frec = arena->frecency[id];
-            if (frec < 0.0f) frec = 0.0f;
-            float fboost = frec * 4.0f;
-            if (fboost > 32.0f) fboost = 32.0f;
-            total += (int32_t)fboost;
+    VeloNodeID batch_ids[8] = {0};
+    const char *batch_cands[8] = {NULL};
+    uint16_t batch_lens[8] = {0};
+    size_t batch_n = 0u;
 
-            velo_heap_push(heap, heap_count, max_results, (VeloHeapItem){
-                .node_id = id,
-                .score = total,
-                .name_len = arena->name_len[id]
-            });
-        }
-        return;
-    }
+    size_t local_stage1 = 0u;
+    uint32_t i = start;
 
-    /* Batch Stage 1 survivors in groups of 8 into velo_sw_score_neon_batch8 */
-    const VeloQueryAtom *prim = &query->atoms[primary_fuzzy_idx];
-    const char *prim_pat = case_sens ? prim->pattern : prim->folded_pattern;
-    size_t prim_pat_len = strlen(prim_pat);
+    uint64x2_t qmask = vdupq_n_u64(query_mask);
 
-    for (size_t base = start; base < end; base += 8u) {
-        size_t batch_n = (end - base < 8u) ? (end - base) : 8u;
-        const char *cands[8] = {NULL};
-        uint16_t clens[8] = {0};
-        VeloNodeID ids[8] = {0};
-        bool pre_ok[8] = {false};
+    while (i + 8u <= end) {
+        uint64x2_t b0 = vld1q_u64(path_blooms + i);
+        uint64x2_t b1 = vld1q_u64(path_blooms + i + 2);
+        uint64x2_t b2 = vld1q_u64(path_blooms + i + 4);
+        uint64x2_t b3 = vld1q_u64(path_blooms + i + 6);
 
-        for (size_t k = 0; k < batch_n; k++) {
-            VeloNodeID id = survivors[base + k];
-            ids[k] = id;
+        uint64x2_t m0 = vceqq_u64(vandq_u64(b0, qmask), qmask);
+        uint64x2_t m1 = vceqq_u64(vandq_u64(b1, qmask), qmask);
+        uint64x2_t m2 = vceqq_u64(vandq_u64(b2, qmask), qmask);
+        uint64x2_t m3 = vceqq_u64(vandq_u64(b3, qmask), qmask);
 
-            /* Check negated atoms first */
-            bool ok = true;
-            for (size_t a = 0; a < atom_count; a++) {
-                if (query->atoms[a].negated) {
-                    if (velo_atom_matches_node(
-                            arena, id, &query->atoms[a], case_sens, false, NULL, NULL, NULL)) {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            pre_ok[k] = ok;
-            if (!ok) continue;
+        uint64x2_t any = vorrq_u64(vorrq_u64(m0, m1), vorrq_u64(m2, m3));
+        if (vmaxvq_u32(vreinterpretq_u32_u64(any)) != 0u) {
+            uint64_t hits[8] = {
+                vgetq_lane_u64(m0, 0), vgetq_lane_u64(m0, 1),
+                vgetq_lane_u64(m1, 0), vgetq_lane_u64(m1, 1),
+                vgetq_lane_u64(m2, 0), vgetq_lane_u64(m2, 1),
+                vgetq_lane_u64(m3, 0), vgetq_lane_u64(m3, 1)
+            };
 
-            const char *raw_name = arena->name_slab.base + arena->name_offset[id];
-            uint16_t raw_len = arena->name_len[id];
-            if (case_sens || velo_is_ascii_only(raw_name, raw_len) ||
-                !arena->folded_slab.base || !arena->folded_len) {
-                cands[k] = raw_name;
-                clens[k] = raw_len;
-            } else {
-                cands[k] = arena->folded_slab.base + arena->folded_offset[id];
-                clens[k] = arena->folded_len[id];
-            }
-        }
+            for (uint32_t k = 0u; k < 8u; k++) {
+                if (hits[k] == 0u) continue;
+                VeloNodeID id = i + k;
+                if (flags[id] & VELO_FLAG_TOMBSTONE) continue;
+                local_stage1++;
 
-        int32_t batch_scores[8];
-        velo_sw_score_neon_batch8(cands, clens, prim_pat, prim_pat_len, case_sens, batch_scores);
-
-        for (size_t k = 0; k < batch_n; k++) {
-            if (!pre_ok[k]) continue;
-            VeloNodeID id = ids[k];
-            int32_t prim_score = batch_scores[k];
-
-            if (prim_score != VELO_SW_NO_MATCH) {
-                prim_score += VELO_SW_BASENAME_BOOST;
-            } else {
-                /* Fallback to full-path match and/or 1-edit typo tolerance */
-                if (!velo_atom_matches_node(
-                        arena, id, prim, case_sens, typo_tol, &prim_score, NULL, NULL)) {
+                if (scope_parent_id != VELO_NODE_INVALID &&
+                    !velo_node_in_scope_fast(arena, id, scope_parent_id, &scope_cached_pid, &scope_cached_ok)) {
                     continue;
                 }
-            }
+                if (!velo_passes_filters(arena, id, query)) {
+                    continue;
+                }
 
-            int32_t total = prim_score;
-            bool ok = true;
-            for (size_t a = 0; a < atom_count; a++) {
-                if (a == primary_fuzzy_idx || query->atoms[a].negated) continue;
-                int32_t s = 0;
-                if (!velo_atom_matches_node(
-                        arena, id, &query->atoms[a], case_sens, typo_tol, &s, NULL, NULL)) {
-                    ok = false;
+                bool neg_hit = false;
+                for (size_t a = 0u; a < atom_count; a++) {
+                    if (query->atoms[a].negated) {
+                        if (velo_atom_matches_node(
+                                arena, id, &query->atoms[a], case_sens, false, NULL, NULL, NULL)) {
+                            neg_hit = true;
+                            break;
+                        }
+                    }
+                }
+                if (neg_hit) continue;
+
+                if (!fast_primary) {
+                    velo_push_scored_node(
+                        arena, query, id, 0, SIZE_MAX, case_sens, typo_tol,
+                        heap, heap_count, max_results);
+                    continue;
+                }
+
+                const char *raw_name = arena->name_slab.base + arena->name_offset[id];
+                uint16_t raw_len = arena->name_len[id];
+                const char *name_to_use = raw_name;
+                uint16_t len_to_use = raw_len;
+                if (!case_sens && !velo_is_ascii_only(raw_name, raw_len) &&
+                    arena->folded_slab.base && arena->folded_len) {
+                    name_to_use = arena->folded_slab.base + arena->folded_offset[id];
+                    len_to_use = arena->folded_len[id];
+                }
+
+                if ((prim_bloom == 0ULL || (name_blooms[id] & prim_bloom) == prim_bloom) &&
+                    velo_is_subsequence_fast(name_to_use, len_to_use, prim_pat, prim_pat_len, case_sens)) {
+                    batch_ids[batch_n] = id;
+                    batch_cands[batch_n] = name_to_use;
+                    batch_lens[batch_n] = len_to_use;
+                    batch_n++;
+                    if (batch_n == 8u) {
+                        velo_flush_neon_batch(
+                            arena, query, batch_ids, batch_cands, batch_lens, 8u,
+                            prim_pat, prim_pat_len, primary_fuzzy_idx, case_sens,
+                            heap, heap_count, max_results);
+                        batch_n = 0u;
+                    }
+                } else if (prim_pat_len > 0u) {
+                    /* Full-path fallback using 1-entry cached parent path */
+                    VeloNodeID pid = arena->parent_id[id];
+                    char full_path[2304];
+                    size_t full_len = 0u;
+                    if (pid == VELO_NODE_INVALID || pid >= arena->count) {
+                        full_len = (raw_len < sizeof(full_path) - 1u) ? raw_len : (sizeof(full_path) - 1u);
+                        memcpy(full_path, raw_name, full_len);
+                        full_path[full_len] = '\0';
+                    } else {
+                        if (pid != path_cached_pid) {
+                            path_cached_len = velo_build_path_unlocked(
+                                arena, pid, path_cached_dir, sizeof(path_cached_dir));
+                            path_cached_pid = pid;
+                        }
+                        full_len = path_cached_len;
+                        if (full_len > 0u) {
+                            memcpy(full_path, path_cached_dir, full_len);
+                            if (full_path[full_len - 1u] != '/' && raw_name[0] != '/' &&
+                                full_len + 1u < sizeof(full_path)) {
+                                full_path[full_len++] = '/';
+                            }
+                        }
+                        size_t avail = sizeof(full_path) - 1u - full_len;
+                        size_t cpy = (raw_len < avail) ? raw_len : avail;
+                        if (cpy > 0u) {
+                            memcpy(full_path + full_len, raw_name, cpy);
+                            full_len += cpy;
+                        }
+                        full_path[full_len] = '\0';
+                    }
+
+                    int32_t ps = VELO_SW_NO_MATCH;
+                    if (!case_sens && !velo_is_ascii_only(full_path, full_len)) {
+                        char fold_path[2304];
+                        size_t fplen = velo_fold_nfc_utf8(full_path, full_len, fold_path, sizeof(fold_path));
+                        if (velo_is_subsequence_fast(fold_path, fplen, prim_pat, prim_pat_len, false)) {
+                            ps = velo_sw_score_scalar(
+                                fold_path, fplen, prim_pat, prim_pat_len, false, false, NULL, NULL);
+                        }
+                    } else {
+                        if (velo_is_subsequence_fast(full_path, full_len, prim_pat, prim_pat_len, case_sens)) {
+                            ps = velo_sw_score_scalar(
+                                full_path, full_len, prim_pat, prim_pat_len, case_sens, false, NULL, NULL);
+                        }
+                    }
+                    if (ps != VELO_SW_NO_MATCH) {
+                        velo_push_scored_node(
+                            arena, query, id, ps, primary_fuzzy_idx, case_sens, false,
+                            heap, heap_count, max_results);
+                    }
+                }
+            }
+        }
+        i += 8u;
+    }
+
+    for (; i < end; i++) {
+        if ((flags[i] & VELO_FLAG_TOMBSTONE) != 0u ||
+            (path_blooms[i] & query_mask) != query_mask) {
+            continue;
+        }
+        local_stage1++;
+
+        if (scope_parent_id != VELO_NODE_INVALID &&
+            !velo_node_in_scope_fast(arena, i, scope_parent_id, &scope_cached_pid, &scope_cached_ok)) {
+            continue;
+        }
+        if (!velo_passes_filters(arena, i, query)) {
+            continue;
+        }
+
+        bool neg_hit = false;
+        for (size_t a = 0u; a < atom_count; a++) {
+            if (query->atoms[a].negated) {
+                if (velo_atom_matches_node(
+                        arena, i, &query->atoms[a], case_sens, false, NULL, NULL, NULL)) {
+                    neg_hit = true;
                     break;
                 }
-                total += s;
             }
-            if (!ok) continue;
+        }
+        if (neg_hit) continue;
 
-            float frec = arena->frecency[id];
-            if (frec < 0.0f) frec = 0.0f;
-            float fboost = frec * 4.0f;
-            if (fboost > 32.0f) fboost = 32.0f;
-            total += (int32_t)fboost;
+        if (!fast_primary) {
+            velo_push_scored_node(
+                arena, query, i, 0, SIZE_MAX, case_sens, typo_tol,
+                heap, heap_count, max_results);
+            continue;
+        }
 
-            velo_heap_push(heap, heap_count, max_results, (VeloHeapItem){
-                .node_id = id,
-                .score = total,
-                .name_len = arena->name_len[id]
-            });
+        const char *raw_name = arena->name_slab.base + arena->name_offset[i];
+        uint16_t raw_len = arena->name_len[i];
+        const char *name_to_use = raw_name;
+        uint16_t len_to_use = raw_len;
+        if (!case_sens && !velo_is_ascii_only(raw_name, raw_len) &&
+            arena->folded_slab.base && arena->folded_len) {
+            name_to_use = arena->folded_slab.base + arena->folded_offset[i];
+            len_to_use = arena->folded_len[i];
+        }
+
+        if ((prim_bloom == 0ULL || (name_blooms[i] & prim_bloom) == prim_bloom) &&
+            velo_is_subsequence_fast(name_to_use, len_to_use, prim_pat, prim_pat_len, case_sens)) {
+            batch_ids[batch_n] = i;
+            batch_cands[batch_n] = name_to_use;
+            batch_lens[batch_n] = len_to_use;
+            batch_n++;
+            if (batch_n == 8u) {
+                velo_flush_neon_batch(
+                    arena, query, batch_ids, batch_cands, batch_lens, 8u,
+                    prim_pat, prim_pat_len, primary_fuzzy_idx, case_sens,
+                    heap, heap_count, max_results);
+                batch_n = 0u;
+            }
+        } else if (prim_pat_len > 0u) {
+            char full_path[2304];
+            size_t full_len = velo_build_path_unlocked(arena, i, full_path, sizeof(full_path));
+            int32_t ps = VELO_SW_NO_MATCH;
+            if (full_len > 0u) {
+                if (!case_sens && !velo_is_ascii_only(full_path, full_len)) {
+                    char fold_path[2304];
+                    size_t fplen = velo_fold_nfc_utf8(full_path, full_len, fold_path, sizeof(fold_path));
+                    if (velo_is_subsequence_fast(fold_path, fplen, prim_pat, prim_pat_len, false)) {
+                        ps = velo_sw_score_scalar(
+                            fold_path, fplen, prim_pat, prim_pat_len, false, false, NULL, NULL);
+                    }
+                } else {
+                    if (velo_is_subsequence_fast(full_path, full_len, prim_pat, prim_pat_len, case_sens)) {
+                        ps = velo_sw_score_scalar(
+                            full_path, full_len, prim_pat, prim_pat_len, case_sens, false, NULL, NULL);
+                    }
+                }
+            }
+            if (ps != VELO_SW_NO_MATCH) {
+                velo_push_scored_node(
+                    arena, query, i, ps, primary_fuzzy_idx, case_sens, false,
+                    heap, heap_count, max_results);
+            }
         }
     }
+
+    if (batch_n > 0u) {
+        velo_flush_neon_batch(
+            arena, query, batch_ids, batch_cands, batch_lens, batch_n,
+            prim_pat, prim_pat_len, primary_fuzzy_idx, case_sens,
+            heap, heap_count, max_results);
+    }
+
+    return local_stage1;
 }
 
 /* =========================================================================
@@ -1305,60 +1410,22 @@ int velo_fuzzy_search(
         }
     }
 
-    uint32_t *stage1_ids = (uint32_t *)malloc((size_t)n_nodes * sizeof(uint32_t));
-    if (!stage1_ids) {
-        pthread_rwlock_unlock((pthread_rwlock_t *)&arena->rwlock);
-        return -ENOMEM;
-    }
-
-    size_t stage1_count = velo_stage1_neon(
-        arena->path_bloom64,
-        arena->flags,
-        n_nodes,
-        query_mask,
-        stage1_ids,
-        (size_t)n_nodes
-    );
-    out_results->stage1_survivors = stage1_count;
-
-    /* Apply subtree scope + structured metadata filters in-place on stage1_ids */
-    uint8_t *scope_cache = NULL;
-    if (scope_parent_id != VELO_NODE_INVALID) {
-        scope_cache = (uint8_t *)calloc((size_t)n_nodes, sizeof(uint8_t));
-        if (!scope_cache) {
-            free(stage1_ids);
-            pthread_rwlock_unlock((pthread_rwlock_t *)&arena->rwlock);
-            return -ENOMEM;
-        }
-    }
-
-    size_t filtered_count = 0;
-    for (size_t i = 0; i < stage1_count; i++) {
-        VeloNodeID id = stage1_ids[i];
-        if (scope_cache && !velo_node_in_scope(arena, id, scope_parent_id, scope_cache)) {
-            continue;
-        }
-        if (!velo_passes_filters(arena, id, query)) {
-            continue;
-        }
-        stage1_ids[filtered_count++] = id;
-    }
-    free(scope_cache);
-
-    if (filtered_count == 0) {
-        free(stage1_ids);
-        pthread_rwlock_unlock((pthread_rwlock_t *)&arena->rwlock);
-        uint64_t t_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        out_results->elapsed_ms = (double)(t_end - t_start) / 1e6;
-        return 0;
-    }
-
-    /* Pick primary positive fuzzy atom for NEON batch8 acceleration */
+    /* Pick primary positive fuzzy atom for fused NEON Stage 1 + Stage 2 acceleration */
     size_t primary_fuzzy_idx = SIZE_MAX;
+    const char *prim_pat = NULL;
+    size_t prim_pat_len = 0u;
+    uint64_t prim_bloom = 0ULL;
+    bool case_sens = query ? query->smart_case_sensitive : false;
+
     if (query) {
         for (size_t a = 0; a < query->atom_count; a++) {
             if (!query->atoms[a].negated && query->atoms[a].mode == VELO_ATOM_FUZZY) {
                 primary_fuzzy_idx = a;
+                prim_pat = case_sens ? query->atoms[a].pattern : query->atoms[a].folded_pattern;
+                prim_pat_len = prim_pat ? strlen(prim_pat) : 0u;
+                if (prim_pat && strchr(prim_pat, '/') == NULL) {
+                    prim_bloom = query->atoms[a].bloom64;
+                }
                 break;
             }
         }
@@ -1366,20 +1433,22 @@ int velo_fuzzy_search(
 
     VeloHeapItem *final_heap = (VeloHeapItem *)malloc(max_results * sizeof(VeloHeapItem));
     if (!final_heap) {
-        free(stage1_ids);
         pthread_rwlock_unlock((pthread_rwlock_t *)&arena->rwlock);
         return -ENOMEM;
     }
     size_t final_count = 0;
+    size_t total_stage1 = 0;
 
-    if (filtered_count < 2048u) {
-        velo_score_survivor_range(
-            arena, query, stage1_ids, 0, filtered_count, primary_fuzzy_idx,
+    if (n_nodes < 16384u) {
+        total_stage1 = velo_fused_search_range(
+            arena, query, scope_parent_id, 0u, n_nodes, query_mask,
+            primary_fuzzy_idx, prim_pat, prim_pat_len, prim_bloom,
             final_heap, &final_count, max_results);
     } else {
         const size_t n_workers = 8u;
         VeloHeapItem *worker_heaps[8] = {0};
         size_t worker_counts[8] = {0};
+        size_t worker_stage1[8] = {0};
         bool ok_alloc = true;
         for (size_t w = 0; w < n_workers; w++) {
             worker_heaps[w] = (VeloHeapItem *)malloc(max_results * sizeof(VeloHeapItem));
@@ -1391,27 +1460,31 @@ int velo_fuzzy_search(
 
         if (!ok_alloc) {
             for (size_t w = 0; w < n_workers; w++) free(worker_heaps[w]);
-            velo_score_survivor_range(
-                arena, query, stage1_ids, 0, filtered_count, primary_fuzzy_idx,
+            total_stage1 = velo_fused_search_range(
+                arena, query, scope_parent_id, 0u, n_nodes, query_mask,
+                primary_fuzzy_idx, prim_pat, prim_pat_len, prim_bloom,
                 final_heap, &final_count, max_results);
         } else {
-            size_t chunk = (filtered_count / n_workers) & ~7u;
-            if (chunk == 0) chunk = filtered_count / n_workers;
+            uint32_t chunk = (n_nodes / (uint32_t)n_workers) & ~7u;
+            if (chunk == 0u) chunk = n_nodes / (uint32_t)n_workers;
 
             VeloHeapItem **wh_ptr = worker_heaps;
             size_t *wc_ptr = worker_counts;
+            size_t *ws_ptr = worker_stage1;
 
             dispatch_apply(n_workers, DISPATCH_APPLY_AUTO, ^(size_t w) {
-                size_t s = w * chunk;
-                size_t e = (w + 1u == n_workers) ? filtered_count : (s + chunk);
+                uint32_t s = (uint32_t)w * chunk;
+                uint32_t e = (w + 1u == n_workers) ? n_nodes : (s + chunk);
                 if (s < e) {
-                    velo_score_survivor_range(
-                        arena, query, stage1_ids, s, e, primary_fuzzy_idx,
+                    ws_ptr[w] = velo_fused_search_range(
+                        arena, query, scope_parent_id, s, e, query_mask,
+                        primary_fuzzy_idx, prim_pat, prim_pat_len, prim_bloom,
                         wh_ptr[w], &wc_ptr[w], max_results);
                 }
             });
 
             for (size_t w = 0; w < n_workers; w++) {
+                total_stage1 += worker_stage1[w];
                 for (size_t k = 0; k < worker_counts[w]; k++) {
                     velo_heap_push(final_heap, &final_count, max_results, worker_heaps[w][k]);
                 }
@@ -1420,7 +1493,7 @@ int velo_fuzzy_search(
         }
     }
 
-    free(stage1_ids);
+    out_results->stage1_survivors = total_stage1;
 
     if (final_count > 0) {
         qsort(final_heap, final_count, sizeof(VeloHeapItem), velo_cmp_desc);

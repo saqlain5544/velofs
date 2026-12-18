@@ -12,15 +12,7 @@
 
 #define VELO_ARENA_MAGIC   0x4F4C4556u /* 'VELO' */
 #define VELO_CACHE_MAGIC   0x434C4556u /* 'VELC' */
-#define VELO_CACHE_VERSION 1u
-
-typedef struct {
-    uint64_t key;        /* (uint64_t)(uint32_t)dev << 32 | (ino & ...), or hash */
-    int32_t  dev;
-    uint64_t ino;
-    VeloNodeID node_id;
-    uint32_t next_idx;   /* UINT32_MAX = end */
-} VeloInoSlot;
+#define VELO_CACHE_VERSION 2u
 
 typedef struct {
     char    *base;
@@ -37,9 +29,9 @@ struct VeloArena {
 
     /* 64-byte aligned SoA columns (mmap MAP_ANON | MAP_PRIVATE) */
     VeloNodeID *parent_id;
-    uint64_t   *name_offset;
+    uint32_t   *name_offset;
     uint16_t   *name_len;
-    uint64_t   *folded_offset;
+    uint32_t   *folded_offset;
     uint16_t   *folded_len;
     uint16_t   *ext_id;
     uint64_t   *name_bloom64;
@@ -48,7 +40,7 @@ struct VeloArena {
     uint64_t   *physical_bytes;
     uint64_t   *logical_bytes;
     int64_t    *mtime_sec;
-    int64_t    *birthtime_sec;
+    uint32_t   *birthtime_sec;
     float      *frecency;
     uint64_t   *ino;
     int32_t    *dev;
@@ -63,13 +55,6 @@ struct VeloArena {
     char   **ext_names;
     uint16_t ext_count;
     uint16_t ext_cap;
-
-    /* (dev, ino) hash index for O(1) hardlink sibling & parent lookup */
-    uint32_t    *ino_buckets;
-    uint32_t     ino_bucket_count;
-    VeloInoSlot *ino_slots;
-    uint32_t     ino_slot_count;
-    uint32_t     ino_slot_cap;
 };
 
 /* Inline helpers */
