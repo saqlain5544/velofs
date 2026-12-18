@@ -34,6 +34,7 @@ public final class SinglePaneBrowserViewController: NSViewController {
 
     private var loadGeneration: UInt64 = 0
     private var watcherDebounceTask: Task<Void, Never>?
+    private var backgroundCrawlTask: Task<Void, Never>?
 
     private let headerBar = NSView()
     private let pathBadgeLabel = NSTextField(labelWithString: "")
@@ -275,9 +276,14 @@ public final class SinglePaneBrowserViewController: NSViewController {
         let dirURL = currentDirectory
         let incHidden = showHidden
 
-        Task.detached(priority: .userInitiated) { [weak self] in
+        watcherDebounceTask?.cancel()
+        backgroundCrawlTask?.cancel()
+
+        // Phase 1 (<2ms): Load immediate directory entries on dedicated I/O queue (never blocking Swift cooperative pool)
+        VeloBackgroundQueues.vfsIO.async { [weak self] in
             let listing = try? VeloVFS.listDirBulk(path: dirURL.path, includeHidden: incHidden)
-            let arenaHandle = try? VeloArenaHandle(initialCapacity: UInt32(max(256, (listing?.entries.count ?? 0) * 2)))
+            let entryCount = listing?.entries.count ?? 0
+            let arenaHandle = try? VeloArenaHandle(initialCapacity: UInt32(max(256, entryCount * 2)))
             var rootID: UInt32 = VELO_NODE_INVALID
             var items: [BrowserFileItem] = []
 
@@ -306,23 +312,9 @@ public final class SinglePaneBrowserViewController: NSViewController {
                 }
             }
 
-            // Crawl shallow subtree asynchronously for instant fuzzy search inside current directory
-            if let arenaHandle {
-                _ = try? arenaHandle.crawlTree(
-                    rootPath: dirURL.path,
-                    options: VeloCrawlOptionsSwift(
-                        maxThreads: 4,
-                        maxDepth: 5,
-                        includeHidden: incHidden,
-                        skipDatalessContents: true,
-                        localMountsOnly: true
-                    )
-                )
-            }
-
-            await MainActor.run { [weak self] in
+            Task { @MainActor [weak self] in
                 guard let self, self.loadGeneration == gen else { return }
-                self.arena?.destroy()
+                // Let ARC deinit free any previous arena once background Preview/Inspector tasks drop references
                 self.watcher?.destroy()
                 self.arena = arenaHandle
                 self.rootNodeID = rootID
@@ -335,6 +327,50 @@ public final class SinglePaneBrowserViewController: NSViewController {
                     self.renderDisplayedItems()
                 }
                 self.emitTelemetry()
+
+                // Phase 2: Optional non-blocking shallow background crawl after 350ms idle into a fresh RCU arena snapshot
+                if entryCount > 0 && entryCount < 400 {
+                    self.scheduleShallowSubtreeCrawl(dirURL: dirURL, includeHidden: incHidden, generation: gen)
+                }
+            }
+        }
+    }
+
+    private func scheduleShallowSubtreeCrawl(
+        dirURL: URL,
+        includeHidden: Bool,
+        generation: UInt64
+    ) {
+        let path = dirURL.path
+        // Never recursively crawl huge root/system/home trees on navigation
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if path == "/" || path == home || path.hasPrefix("/System") || path.hasPrefix("/Volumes") || path.hasPrefix("/Library") || path.hasPrefix(home + "/Library") {
+            return
+        }
+        backgroundCrawlTask?.cancel()
+        backgroundCrawlTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, !Task.isCancelled, self.loadGeneration == generation else { return }
+            VeloBackgroundQueues.crawler.async { [weak self] in
+                guard let crawledArena = try? VeloArenaHandle(initialCapacity: 2048) else { return }
+                let crawledRootID = (try? crawledArena.crawlTree(
+                    rootPath: path,
+                    options: VeloCrawlOptionsSwift(
+                        maxThreads: 2,
+                        maxDepth: 2,
+                        includeHidden: includeHidden,
+                        skipDatalessContents: true,
+                        localMountsOnly: true
+                    )
+                )) ?? VELO_NODE_INVALID
+                guard crawledArena.nodeCount > 0 else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.loadGeneration == generation else { return }
+                    // Atomic RCU arena swap — zero duplicate nodes, zero reader/writer contention
+                    self.arena = crawledArena
+                    self.rootNodeID = crawledRootID
+                    self.emitTelemetry()
+                }
             }
         }
     }
@@ -357,10 +393,13 @@ public final class SinglePaneBrowserViewController: NSViewController {
                 isFuzzyFlatList = true
                 var matched: [BrowserFileItem] = []
                 matched.reserveCapacity(output.matches.count)
+                var seenPaths = Set<String>()
+                seenPaths.reserveCapacity(output.matches.count)
                 for m in output.matches {
                     if let node = arena.getNode(nodeID: m.nodeID),
                        let path = arena.getPath(nodeID: m.nodeID),
-                       path != currentDirectory.path {
+                       path != currentDirectory.path,
+                       seenPaths.insert(path).inserted {
                         matched.append(BrowserFileItem(nodeEntry: node, fullPath: path, matchPositions: m.matchPositions))
                     }
                 }
@@ -470,10 +509,9 @@ public final class SinglePaneBrowserViewController: NSViewController {
             }
         }) else { return }
 
+        // Use kqueue EVFILT_VNODE on the exact active directory for <1ms live updates
+        // without recursive subtree FSEvents reload storms.
         try? w.watchDir(dirURL.path)
-        if VeloVFS.isLocalMount(path: dirURL.path) {
-            try? w.startFSEvents(rootPath: dirURL.path)
-        }
         self.watcher = w
     }
 

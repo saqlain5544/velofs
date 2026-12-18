@@ -8,6 +8,7 @@ public final class OmnibarToolbarView: NSView, NSTextFieldDelegate {
     public var onFuzzyQueryChanged: ((String) -> Void)?
     public var onContentSearchRequested: ((String) -> Void)?
     public var onClearFilter: (() -> Void)?
+    public var onEditingEnded: (() -> Void)?
     public var onLayoutSelected: ((VeloLayoutMode) -> Void)?
     public var onJobsPillClicked: ((NSView) -> Void)?
     public var onBackClicked: (() -> Void)?
@@ -85,7 +86,8 @@ public final class OmnibarToolbarView: NSView, NSTextFieldDelegate {
         editField.isHidden = true
         editField.translatesAutoresizingMaskIntoConstraints = false
 
-        let clickGesture = NSClickGestureRecognizer(target: self, action: #selector(omnibarBackgroundClicked))
+        let clickGesture = NSClickGestureRecognizer(target: self, action: #selector(omnibarBackgroundClicked(_:)))
+        clickGesture.delaysPrimaryMouseButtonEvents = false
         omnibarBox.addGestureRecognizer(clickGesture)
 
         omnibarBox.addSubview(breadcrumbScroll)
@@ -165,6 +167,12 @@ public final class OmnibarToolbarView: NSView, NSTextFieldDelegate {
 
     public func setDirectory(_ url: URL) {
         currentURL = url
+        if isEditingPath && window?.firstResponder !== editField.currentEditor() {
+            isEditingPath = false
+            editField.isHidden = true
+            breadcrumbScroll.isHidden = false
+            onEditingEnded?()
+        }
         if !isEditingPath {
             editField.stringValue = url.path
         }
@@ -222,6 +230,7 @@ public final class OmnibarToolbarView: NSView, NSTextFieldDelegate {
         editField.isHidden = true
         breadcrumbScroll.isHidden = false
         window?.makeFirstResponder(nil)
+        onEditingEnded?()
     }
 
     private func rebuildBreadcrumbs() {
@@ -269,6 +278,14 @@ public final class OmnibarToolbarView: NSView, NSTextFieldDelegate {
             let query = val.hasPrefix("?") ? String(val.dropFirst()) : val
             onFuzzyQueryChanged?(query)
         }
+    }
+
+    public func controlTextDidEndEditing(_ obj: Notification) {
+        guard isEditingPath else { return }
+        isEditingPath = false
+        editField.isHidden = true
+        breadcrumbScroll.isHidden = false
+        onEditingEnded?()
     }
 
     public func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -327,7 +344,11 @@ public final class OmnibarToolbarView: NSView, NSTextFieldDelegate {
         onNavigateToURL?(URL(fileURLWithPath: path, isDirectory: true))
     }
 
-    @objc private func omnibarBackgroundClicked() {
+    @objc private func omnibarBackgroundClicked(_ recognizer: NSClickGestureRecognizer) {
+        let pt = recognizer.location(in: omnibarBox)
+        if let hit = omnibarBox.hitTest(pt), hit is NSButton {
+            return
+        }
         beginEditing()
     }
 

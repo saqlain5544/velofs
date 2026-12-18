@@ -67,7 +67,12 @@ final class TabularSQLitePreviewView: NSView, NSTableViewDataSource, NSTableView
         pillsScroll.isHidden = true
 
         ddlTextView.isEditable = false
-        ddlTextView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        ddlTextView.isVerticallyResizable = true
+        ddlTextView.isHorizontallyResizable = false
+        ddlTextView.autoresizingMask = [.width]
+        ddlTextView.textContainer?.widthTracksTextView = true
+        ddlTextView.textContainerInset = NSSize(width: 8, height: 4)
+        ddlTextView.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
         ddlTextView.backgroundColor = NSColor(calibratedWhite: 0.11, alpha: 1.0)
         ddlTextView.textColor = NSColor(calibratedRed: 0.65, green: 0.85, blue: 0.98, alpha: 1.0)
         ddlScroll.documentView = ddlTextView
@@ -75,17 +80,21 @@ final class TabularSQLitePreviewView: NSView, NSTableViewDataSource, NSTableView
         ddlScroll.isHidden = true
 
         prevPageBtn.bezelStyle = .rounded
+        prevPageBtn.controlSize = .small
         prevPageBtn.target = self
         prevPageBtn.action = #selector(prevPagePressed)
         nextPageBtn.bezelStyle = .rounded
+        nextPageBtn.controlSize = .small
         nextPageBtn.target = self
         nextPageBtn.action = #selector(nextPagePressed)
-        pageLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        pageLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         pageLabel.textColor = .secondaryLabelColor
+        microStatsLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         paginationBar.setViews([prevPageBtn, pageLabel, nextPageBtn, NSView(), microStatsLabel], in: .leading)
         paginationBar.orientation = .horizontal
-        paginationBar.spacing = 8
+        paginationBar.alignment = .centerY
+        paginationBar.spacing = 6
         paginationBar.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
 
         tableView.dataSource = self
@@ -101,6 +110,7 @@ final class TabularSQLitePreviewView: NSView, NSTableViewDataSource, NSTableView
 
         let root = NSStackView(views: [topBar, pillsScroll, ddlScroll, paginationBar, tableScroll])
         root.orientation = .vertical
+        root.alignment = .leading
         root.spacing = 0
         root.translatesAutoresizingMaskIntoConstraints = false
         addSubview(root)
@@ -110,8 +120,13 @@ final class TabularSQLitePreviewView: NSView, NSTableViewDataSource, NSTableView
             root.leadingAnchor.constraint(equalTo: leadingAnchor),
             root.trailingAnchor.constraint(equalTo: trailingAnchor),
             root.bottomAnchor.constraint(equalTo: bottomAnchor),
-            pillsScroll.heightAnchor.constraint(equalToConstant: 32),
-            ddlScroll.heightAnchor.constraint(equalToConstant: 66)
+            topBar.widthAnchor.constraint(equalTo: root.widthAnchor),
+            pillsScroll.widthAnchor.constraint(equalTo: root.widthAnchor),
+            ddlScroll.widthAnchor.constraint(equalTo: root.widthAnchor),
+            paginationBar.widthAnchor.constraint(equalTo: root.widthAnchor),
+            tableScroll.widthAnchor.constraint(equalTo: root.widthAnchor),
+            pillsScroll.heightAnchor.constraint(equalToConstant: 28),
+            ddlScroll.heightAnchor.constraint(equalToConstant: 44)
         ])
     }
 

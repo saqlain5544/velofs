@@ -3,6 +3,7 @@ import CVeloCore
 import os
 import QuickLookUI
 import UniformTypeIdentifiers
+import VeloCoreSwift
 
 private final class VeloStatusCardView: NSView {
     private let iconLabel = NSTextField(labelWithString: "")
@@ -124,57 +125,80 @@ public final class UniversalPreviewViewController: NSViewController {
 
         fileNameLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         fileNameLabel.lineBreakMode = .byTruncatingMiddle
+        fileNameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         fileMetaLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         fileMetaLabel.textColor = .secondaryLabelColor
         fileMetaLabel.lineBreakMode = .byTruncatingTail
+        fileMetaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let titleStack = NSStackView(views: [fileNameLabel, fileMetaLabel])
         titleStack.orientation = .vertical
         titleStack.alignment = .leading
         titleStack.spacing = 1
+        titleStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         modeSegment.selectedSegment = 0
+        modeSegment.controlSize = .small
         modeSegment.target = self
         modeSegment.action = #selector(modeSegmentChanged)
 
         openEditorBtn.bezelStyle = .rounded
+        openEditorBtn.controlSize = .small
+        openEditorBtn.title = "Open"
         openEditorBtn.target = self
         openEditorBtn.action = #selector(openInEditorPressed)
 
         zenBtn.bezelStyle = .rounded
+        zenBtn.controlSize = .small
         zenBtn.target = self
         zenBtn.action = #selector(zenPressed)
 
         let headerBar = NSStackView(views: [fileIconView, titleStack, NSView(), modeSegment, openEditorBtn, zenBtn])
         headerBar.orientation = .horizontal
         headerBar.alignment = .centerY
-        headerBar.spacing = 8
-        headerBar.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        headerBar.spacing = 6
+        headerBar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+
+        headerBar.translatesAutoresizingMaskIntoConstraints = false
 
         let divider = NSBox()
         divider.boxType = .separator
+        divider.translatesAutoresizingMaskIntoConstraints = false
+
+        contentHost.translatesAutoresizingMaskIntoConstraints = false
 
         dirDashboardView.onNavigateToSubdirectory = { [weak self] subURL in
             self?.onNavigateToSubdirectory?(subURL)
         }
 
-        let mainStack = NSStackView(views: [headerBar, divider, contentHost])
-        mainStack.orientation = .vertical
-        mainStack.spacing = 0
-        mainStack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(mainStack)
+        root.addSubview(headerBar)
+        root.addSubview(divider)
+        root.addSubview(contentHost)
 
         NSLayoutConstraint.activate([
-            mainStack.topAnchor.constraint(equalTo: root.topAnchor),
-            mainStack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            mainStack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            mainStack.bottomAnchor.constraint(equalTo: root.bottomAnchor)
+            headerBar.topAnchor.constraint(equalTo: root.topAnchor),
+            headerBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            headerBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            headerBar.heightAnchor.constraint(equalToConstant: 42),
+
+            divider.topAnchor.constraint(equalTo: headerBar.bottomAnchor),
+            divider.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+
+            contentHost.topAnchor.constraint(equalTo: divider.bottomAnchor),
+            contentHost.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            contentHost.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            contentHost.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
 
         showEmptyCard()
     }
 
     // MARK: - Public Interface
+
+    public func preview(url: URL, arenaHandle: VeloArenaHandle?, nodeID: UInt32) {
+        preview(url: url, arena: arenaHandle?.rawPointer, nodeID: nodeID)
+    }
 
     public func preview(url: URL, arena: OpaquePointer?, nodeID: UInt32) {
         _ = view
@@ -199,7 +223,7 @@ public final class UniversalPreviewViewController: NSViewController {
         }
 
         let path = url.path
-        currentTask = Task.detached(priority: .userInitiated) { [weak self] in
+        VeloBackgroundQueues.preview.async { [weak self] in
             guard let self else { return }
             if self.currentGeneration() != gen { return }
 
@@ -211,9 +235,9 @@ public final class UniversalPreviewViewController: NSViewController {
                 velo_stat_classify(cPath, &err, &size, &flags, &mode)
             }
 
-            if Task.isCancelled || self.currentGeneration() != gen { return }
+            if self.currentGeneration() != gen { return }
 
-            await MainActor.run { [weak self] in
+            Task { @MainActor [weak self] in
                 guard let self, self.currentGeneration() == gen else { return }
                 self.currentKind = kind
                 self.dispatchPreview(url: url, kind: kind, err: err, size: size, flags: flags, mode: mode, generation: gen)
@@ -272,7 +296,8 @@ public final class UniversalPreviewViewController: NSViewController {
     ) {
         guard currentGeneration() == generation else { return }
         let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
-        fileMetaLabel.stringValue = "\(sizeStr)  •  \(url.pathExtension.isEmpty ? "item" : url.pathExtension.uppercased())"
+        let kindTag = (kind == VELO_KIND_DIRECTORY) ? "Folder" : (url.pathExtension.isEmpty ? "File" : url.pathExtension.uppercased())
+        fileMetaLabel.stringValue = "\(sizeStr)  •  \(kindTag)"
 
         // Critical safety gates BEFORE any file open() or previewer invocation
         switch kind {

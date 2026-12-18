@@ -12,10 +12,36 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         NSApp.mainMenu = buildMainMenu()
 
-        let wc = VeloWindowController()
+        var initialDir = FileManager.default.homeDirectoryForCurrentUser
+        for arg in CommandLine.arguments.dropFirst() {
+            if arg.hasPrefix("-") { continue }
+            let expanded = (arg as NSString).expandingTildeInPath
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir) {
+                let u = URL(fileURLWithPath: expanded, isDirectory: isDir.boolValue)
+                initialDir = isDir.boolValue ? u : u.deletingLastPathComponent()
+                break
+            }
+        }
+
+        let wc = VeloWindowController(initialDirectory: initialDir)
         self.mainWindowController = wc
         wc.showWindow(nil)
         wc.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    public func application(_ application: NSApplication, open urls: [URL]) {
+        guard let first = urls.first else { return }
+        var isDir: ObjCBool = false
+        let target: URL
+        if FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir) {
+            target = isDir.boolValue ? first : first.deletingLastPathComponent()
+        } else {
+            target = first
+        }
+        mainWindowController?.openDirectory(target)
+        mainWindowController?.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
@@ -97,7 +123,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let goMenu = NSMenu(title: "Go")
         goMenu.addItem(makeMenuItem("Back", commandID: "nav.back", key: "[", mods: [.command]))
         goMenu.addItem(makeMenuItem("Forward", commandID: "nav.forward", key: "]", mods: [.command]))
-        goMenu.addItem(makeMenuItem("Enclosing Folder", commandID: "nav.up", key: "", mods: []))
+        goMenu.addItem(makeMenuItem("Enclosing Folder", commandID: "nav.up", key: String(UnicodeScalar(NSUpArrowFunctionKey)!), mods: [.command]))
         goMenu.addItem(makeMenuItem("Edit Location Path", commandID: "nav.goToPath", key: "l", mods: [.command]))
         goMenu.addItem(.separator())
         goMenu.addItem(makeMenuItem("Home", commandID: "nav.home", key: "H", mods: [.command, .shift]))

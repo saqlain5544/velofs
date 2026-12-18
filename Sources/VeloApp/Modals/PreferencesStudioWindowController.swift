@@ -62,6 +62,7 @@ public final class PreferencesStudioWindowController: NSWindowController {
         loadFields(from: draftConfig)
         window?.center()
         showWindow(nil)
+        NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
     }
 
@@ -217,6 +218,11 @@ public final class PreferencesStudioWindowController: NSWindowController {
         tomlTextView.isRichText = false
         tomlTextView.isAutomaticQuoteSubstitutionEnabled = false
         tomlTextView.isAutomaticDashSubstitutionEnabled = false
+        tomlTextView.isVerticallyResizable = true
+        tomlTextView.isHorizontallyResizable = false
+        tomlTextView.minSize = NSSize(width: 0, height: 240)
+        tomlTextView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        tomlTextView.textContainer?.widthTracksTextView = true
         tomlTextView.font = VeloThemePalette.monoFont
         tomlTextView.autoresizingMask = [.width]
 

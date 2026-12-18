@@ -270,10 +270,10 @@ private final class MillerSingleColumnView: NSView, NSTableViewDataSource, NSTab
     func loadDirectory() {
         let dirURL = directory
         let hidden = showHidden
-        Task.detached(priority: .userInitiated) { [weak self] in
+        VeloBackgroundQueues.vfsIO.async { [weak self] in
             let listing = try? VeloVFS.listDirBulk(path: dirURL.path, includeHidden: hidden)
             let items = (listing?.entries ?? []).map { BrowserFileItem(dirEntry: $0, parentURL: dirURL) }
-            await MainActor.run { [weak self] in
+            Task { @MainActor [weak self] in
                 self?.setItems(items)
             }
         }

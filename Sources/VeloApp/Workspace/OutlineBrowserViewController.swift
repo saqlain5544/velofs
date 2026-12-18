@@ -123,6 +123,7 @@ public final class OutlineBrowserViewController: NSViewController, NSOutlineView
         density: RowDensity,
         isFuzzyFlatList: Bool
     ) {
+        let dirChanged = (self.currentDirectory.path != directory.path)
         self.currentDirectory = directory
         self.sortColumn = sortColumn
         self.sortAscending = sortAscending
@@ -136,11 +137,12 @@ public final class OutlineBrowserViewController: NSViewController, NSOutlineView
 
         let ordered = isFuzzyFlatList ? items : BrowserFormatting.sort(items, by: sortColumn, ascending: sortAscending)
         self.rootNodes = ordered.map { TreeNode(item: $0) }
-        self.flatItemsByPath = Dictionary(uniqueKeysWithValues: rootNodes.map { ($0.item.url.path, $0) })
+        self.flatItemsByPath = Dictionary(rootNodes.map { ($0.item.url.path, $0) }, uniquingKeysWith: { first, _ in first })
         outlineView.reloadData()
 
-        if !rootNodes.isEmpty && outlineView.selectedRowIndexes.isEmpty {
+        if !rootNodes.isEmpty && (dirChanged || outlineView.selectedRowIndexes.isEmpty) {
             outlineView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            outlineView.scrollRowToVisible(0)
         }
         emitSelection()
     }
@@ -320,14 +322,14 @@ public final class OutlineBrowserViewController: NSViewController, NSOutlineView
         let sCol = sortColumn
         let sAsc = sortAscending
 
-        Task.detached(priority: .userInitiated) { [weak self] in
+        VeloBackgroundQueues.vfsIO.async { [weak self] in
             let listing = try? VeloVFS.listDirBulk(path: dirURL.path, includeHidden: incHidden)
             let items = (listing?.entries ?? []).map {
                 BrowserFileItem(dirEntry: $0, parentURL: dirURL)
             }
             let sorted = BrowserFormatting.sort(items, by: sCol, ascending: sAsc)
 
-            await MainActor.run { [weak self] in
+            Task { @MainActor [weak self] in
                 guard let self else { return }
                 node.isLoading = false
                 node.children = sorted.map { TreeNode(item: $0) }
@@ -540,8 +542,25 @@ private final class OutlineNameCell: NSTableCellView {
         fatalError("init(coder:) has not been implemented")
     }
 
+    private static var iconCache: [String: NSImage] = [:]
+
+    private static func cachedIcon(for item: BrowserFileItem) -> NSImage {
+        if item.isAppBundle {
+            return NSWorkspace.shared.icon(forFile: item.url.path)
+        }
+        let key = item.isDirectory ? "__dir__" : "ext:\(item.ext.lowercased())"
+        if let cached = iconCache[key] {
+            return cached
+        }
+        let img = NSWorkspace.shared.icon(forFile: item.url.path)
+        if iconCache.count < 256 {
+            iconCache[key] = img
+        }
+        return img
+    }
+
     func configure(item: BrowserFileItem, palette: VeloThemePalette) {
-        iconView.image = NSWorkspace.shared.icon(forFile: item.url.path)
+        iconView.image = Self.cachedIcon(for: item)
         nameField.isEditable = false
         nameField.isBordered = false
         nameField.drawsBackground = false

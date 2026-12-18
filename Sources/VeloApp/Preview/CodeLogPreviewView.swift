@@ -72,26 +72,33 @@ final class CodeLogPreviewView: NSView, NSOutlineViewDataSource, NSOutlineViewDe
 
     private func setupUI() {
         prevWindowBtn.bezelStyle = .rounded
+        prevWindowBtn.controlSize = .small
         prevWindowBtn.target = self
         prevWindowBtn.action = #selector(prevWindowPressed)
 
         nextWindowBtn.bezelStyle = .rounded
+        nextWindowBtn.controlSize = .small
         nextWindowBtn.target = self
         nextWindowBtn.action = #selector(nextWindowPressed)
 
+        tailToggle.controlSize = .small
         tailToggle.target = self
         tailToggle.action = #selector(tailToggled)
 
+        wrapToggle.controlSize = .small
         wrapToggle.target = self
         wrapToggle.action = #selector(wrapToggled)
 
         modeControl.selectedSegment = 0
+        modeControl.controlSize = .small
         modeControl.target = self
         modeControl.action = #selector(modeChanged)
         modeControl.isHidden = true
 
-        headerInfoLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        headerInfoLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
         headerInfoLabel.textColor = .secondaryLabelColor
+        headerInfoLabel.lineBreakMode = .byTruncatingTail
+        headerInfoLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let toolbar = NSStackView(views: [
             headerInfoLabel, NSView(),
@@ -99,25 +106,31 @@ final class CodeLogPreviewView: NSView, NSOutlineViewDataSource, NSOutlineViewDe
             wrapToggle, tailToggle, modeControl
         ])
         toolbar.orientation = .horizontal
-        toolbar.spacing = 8
-        toolbar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        toolbar.alignment = .centerY
+        toolbar.spacing = 6
+        toolbar.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
 
         findField.placeholderString = "Regex find..."
+        findField.controlSize = .small
+        findField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         findField.target = self
         findField.action = #selector(runRegexFind)
         findPrevBtn.bezelStyle = .rounded
+        findPrevBtn.controlSize = .small
         findPrevBtn.target = self
         findPrevBtn.action = #selector(findPrevPressed)
         findNextBtn.bezelStyle = .rounded
+        findNextBtn.controlSize = .small
         findNextBtn.target = self
         findNextBtn.action = #selector(findNextPressed)
-        findStatusLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        findStatusLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         findStatusLabel.textColor = .secondaryLabelColor
 
         let findBar = NSStackView(views: [findField, findPrevBtn, findNextBtn, findStatusLabel])
         findBar.orientation = .horizontal
+        findBar.alignment = .centerY
         findBar.spacing = 6
-        findBar.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 6, right: 10)
+        findBar.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 5, right: 10)
 
         textView.isEditable = false
         textView.isSelectable = true
@@ -161,6 +174,7 @@ final class CodeLogPreviewView: NSView, NSOutlineViewDataSource, NSOutlineViewDe
 
         let container = NSStackView(views: [toolbar, findBar, textScrollView, treeScrollView])
         container.orientation = .vertical
+        container.alignment = .leading
         container.spacing = 0
         container.translatesAutoresizingMaskIntoConstraints = false
         addSubview(container)
@@ -169,7 +183,11 @@ final class CodeLogPreviewView: NSView, NSOutlineViewDataSource, NSOutlineViewDe
             container.topAnchor.constraint(equalTo: topAnchor),
             container.leadingAnchor.constraint(equalTo: leadingAnchor),
             container.trailingAnchor.constraint(equalTo: trailingAnchor),
-            container.bottomAnchor.constraint(equalTo: bottomAnchor)
+            container.bottomAnchor.constraint(equalTo: bottomAnchor),
+            toolbar.widthAnchor.constraint(equalTo: container.widthAnchor),
+            findBar.widthAnchor.constraint(equalTo: container.widthAnchor),
+            textScrollView.widthAnchor.constraint(equalTo: container.widthAnchor),
+            treeScrollView.widthAnchor.constraint(equalTo: container.widthAnchor)
         ])
     }
 

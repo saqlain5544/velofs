@@ -25,23 +25,35 @@ final class DirectoryDashboardPreviewView: NSView {
     }
 
     private func setupUI() {
-        titleLabel.font = .systemFont(ofSize: 16, weight: .semibold)
-        countsLabel.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        titleLabel.lineBreakMode = .byTruncatingMiddle
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        countsLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         countsLabel.textColor = .secondaryLabelColor
+        countsLabel.lineBreakMode = .byTruncatingTail
+        countsLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        gitCardLabel.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        gitCardLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         gitCardLabel.textColor = .labelColor
         gitCardLabel.backgroundColor = NSColor(calibratedWhite: 0.13, alpha: 1.0)
         gitCardLabel.drawsBackground = true
         gitCardLabel.maximumNumberOfLines = 4
         gitCardLabel.isHidden = true
+        gitCardLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         topChildrenStack.orientation = .vertical
-        topChildrenStack.spacing = 6
+        topChildrenStack.alignment = .leading
+        topChildrenStack.spacing = 5
 
         readmeTextView.isEditable = false
         readmeTextView.isSelectable = true
-        readmeTextView.textContainerInset = NSSize(width: 12, height: 12)
+        readmeTextView.drawsBackground = false
+        readmeTextView.isVerticallyResizable = true
+        readmeTextView.isHorizontallyResizable = false
+        readmeTextView.autoresizingMask = [.width]
+        readmeTextView.textContainer?.widthTracksTextView = true
+        readmeTextView.textContainerInset = NSSize(width: 12, height: 10)
+        readmeScroll.drawsBackground = false
         readmeScroll.documentView = readmeTextView
         readmeScroll.hasVerticalScroller = true
         readmeScroll.isHidden = true
@@ -49,11 +61,13 @@ final class DirectoryDashboardPreviewView: NSView {
         let header = NSStackView(views: [titleLabel, countsLabel, gitCardLabel, topChildrenStack])
         header.orientation = .vertical
         header.alignment = .leading
-        header.spacing = 8
-        header.edgeInsets = NSEdgeInsets(top: 12, left: 14, bottom: 10, right: 14)
+        header.spacing = 6
+        header.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 8, right: 12)
+        header.translatesAutoresizingMaskIntoConstraints = false
 
         let root = NSStackView(views: [header, readmeScroll])
         root.orientation = .vertical
+        root.alignment = .leading
         root.spacing = 0
         root.translatesAutoresizingMaskIntoConstraints = false
         addSubview(root)
@@ -63,8 +77,11 @@ final class DirectoryDashboardPreviewView: NSView {
             root.leadingAnchor.constraint(equalTo: leadingAnchor),
             root.trailingAnchor.constraint(equalTo: trailingAnchor),
             root.bottomAnchor.constraint(equalTo: bottomAnchor),
-            topChildrenStack.widthAnchor.constraint(equalTo: header.widthAnchor, constant: -28),
-            gitCardLabel.widthAnchor.constraint(equalTo: header.widthAnchor, constant: -28)
+            header.widthAnchor.constraint(equalTo: root.widthAnchor),
+            readmeScroll.widthAnchor.constraint(equalTo: root.widthAnchor),
+            countsLabel.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor, constant: -24),
+            topChildrenStack.widthAnchor.constraint(equalTo: header.widthAnchor, constant: -24),
+            gitCardLabel.widthAnchor.constraint(equalTo: header.widthAnchor, constant: -24)
         ])
     }
 
@@ -90,7 +107,7 @@ final class DirectoryDashboardPreviewView: NSView {
         readmeScroll.isHidden = true
 
         let path = url.path
-        Task.detached(priority: .userInitiated) {
+        VeloBackgroundQueues.preview.async { [weak self] in
             var listing = VeloDirListing()
             let rc = path.withCString { velo_list_dir_bulk($0, true, &listing) }
             defer { velo_dir_listing_free(&listing) }
@@ -149,7 +166,7 @@ final class DirectoryDashboardPreviewView: NSView {
                 }
             }
 
-            await MainActor.run { [weak self] in
+            Task { @MainActor [weak self] in
                 guard let self, self.loadGeneration == gen else { return }
 
                 let logStr = ByteCountFormatter.string(fromByteCount: Int64(totalLogical), countStyle: .file)
@@ -197,19 +214,16 @@ final class DirectoryDashboardPreviewView: NSView {
 
                     let row = NSStackView(views: [btn, NSView(), bar, szLbl])
                     row.orientation = .horizontal
+                    row.alignment = .centerY
                     row.spacing = 8
                     self.topChildrenStack.addArrangedSubview(row)
+                    row.widthAnchor.constraint(equalTo: self.topChildrenStack.widthAnchor).isActive = true
                 }
 
                 if let readmeRaw {
                     self.readmeScroll.isHidden = false
-                    if let attr = try? AttributedString(markdown: readmeRaw, options: .init(interpretedSyntax: .full)) {
-                        let mut = NSMutableAttributedString(attributedString: NSAttributedString(attr))
-                        mut.addAttribute(.foregroundColor, value: NSColor.labelColor, range: NSRange(location: 0, length: mut.length))
-                        self.readmeTextView.textStorage?.setAttributedString(mut)
-                    } else {
-                        self.readmeTextView.string = readmeRaw
-                    }
+                    let attr = DocumentMedia3DPreviewView.renderMarkupAttributedString(readmeRaw, ext: "md")
+                    self.readmeTextView.textStorage?.setAttributedString(attr)
                 } else {
                     self.readmeScroll.isHidden = true
                 }

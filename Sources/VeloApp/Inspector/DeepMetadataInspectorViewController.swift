@@ -6,6 +6,7 @@ import CVeloCore
 import ImageIO
 import PDFKit
 import UniformTypeIdentifiers
+import VeloCoreSwift
 
 // MARK: - Sendable Snapshot Models
 
@@ -225,6 +226,7 @@ public final class DeepMetadataInspectorViewController: NSViewController {
     private var inspectGeneration: UInt64 = 0
     private var activeTasks: [Task<Void, Never>] = []
     private var currentURL: URL?
+    private var currentArenaHandle: VeloArenaHandle?
     private var currentArena: OpaquePointer?
     private var currentNodeID: UInt32 = VELO_NODE_INVALID
     private var currentForensics: ForensicsSnapshot?
@@ -232,13 +234,14 @@ public final class DeepMetadataInspectorViewController: NSViewController {
     private var currentOpenFDs: [OpenFDSnapshot] = []
     private var hardlinkSiblings: [HardlinkItem] = []
     private var useIECUnits: Bool = true
+    private var openFDsLoadedForGen: UInt64 = 0
 
     // MARK: Top Header & Tabs
     private let titleLabel = NSTextField(labelWithString: "No Selection")
     private let subtitleLabel = NSTextField(labelWithString: "Select a file or folder to inspect")
     private let badgeStack = NSStackView()
     private let tabSegment = NSSegmentedControl(
-        labels: ["General & APFS", "Domain / Media / Git", "xattr & Hashes", "Open PIDs & Provenance"],
+        labels: ["General", "Domain & Git", "xattr & Hashes", "PIDs & Origin"],
         trackingMode: .selectOne,
         target: nil,
         action: nil
@@ -315,13 +318,20 @@ public final class DeepMetadataInspectorViewController: NSViewController {
 
     // MARK: Public API
 
+    public func inspect(url: URL, arenaHandle: VeloArenaHandle?, nodeID: UInt32) {
+        self.currentArenaHandle = arenaHandle
+        inspect(url: url, arena: arenaHandle?.rawPointer, nodeID: nodeID)
+    }
+
     public func inspect(url: URL, arena: OpaquePointer?, nodeID: UInt32) {
+        _ = view
         cancelActiveTasks()
         inspectGeneration &+= 1
         let gen = inspectGeneration
 
         currentURL = url
         currentArena = arena
+        if arena == nil { currentArenaHandle = nil }
         currentNodeID = nodeID
         currentForensics = nil
         currentHashes = nil
@@ -333,16 +343,17 @@ public final class DeepMetadataInspectorViewController: NSViewController {
         resetPlaceholders(status: "Inspecting...")
 
         let path = url.path
+        let retainedHandle = currentArenaHandle
         let arenaBox = UncheckedOpaqueBox(pointer: arena)
 
-        // 1. Forensics + Spotlight LastUsed + Hardlinks
-        let t1 = Task.detached(priority: .userInitiated) { [weak self] in
+        // 1. Forensics + Spotlight LastUsed + Hardlinks on dedicated forensics GCD queue
+        VeloBackgroundQueues.forensics.async { [weak self] in
             let snap = Self.loadForensics(path: path, url: url)
             var siblings: [HardlinkItem] = []
-            if let snap, snap.nlink > 1, let arenaPtr = arenaBox.pointer {
+            if let snap, snap.nlink > 1, let arenaPtr = retainedHandle?.rawPointer ?? arenaBox.pointer {
                 siblings = Self.lookupHardlinks(arena: arenaPtr, dev: snap.dev, ino: snap.ino)
             }
-            await MainActor.run {
+            Task { @MainActor [weak self] in
                 guard let self, self.inspectGeneration == gen else { return }
                 if let snap {
                     self.applyForensics(snap, hardlinks: siblings)
@@ -352,24 +363,30 @@ public final class DeepMetadataInspectorViewController: NSViewController {
                 }
             }
         }
-        activeTasks.append(t1)
 
-        // 2. Live Open PIDs
-        let t2 = Task.detached(priority: .utility) { [weak self] in
+        // 2. Live Open PIDs only when Tab 4 is active (avoids expensive proc_listpids scan on every keypress)
+        if tabSegment.selectedSegment == 3 {
+            loadOpenFDsAsync(path: path, gen: gen)
+        }
+    }
+
+    private func loadOpenFDsAsync(path: String, gen: UInt64) {
+        openFDsLoadedForGen = gen
+        VeloBackgroundQueues.openFDs.async { [weak self] in
             let fds = Self.loadOpenFDs(path: path)
-            await MainActor.run {
+            Task { @MainActor [weak self] in
                 guard let self, self.inspectGeneration == gen else { return }
                 self.currentOpenFDs = fds
                 self.pidTable.reloadData()
             }
         }
-        activeTasks.append(t2)
     }
 
     public func clear() {
         cancelActiveTasks()
         inspectGeneration &+= 1
         currentURL = nil
+        currentArenaHandle = nil
         currentArena = nil
         currentNodeID = VELO_NODE_INVALID
         currentForensics = nil
@@ -389,14 +406,13 @@ public final class DeepMetadataInspectorViewController: NSViewController {
     }
 
     private func dispatchDomainAndHashTasks(url: URL, path: String, forensics: ForensicsSnapshot, gen: UInt64) {
-        let tDomain = Task.detached(priority: .utility) { [weak self] in
+        VeloBackgroundQueues.forensics.async { [weak self] in
             let gitSnap = Self.loadGit(path: path)
             var machoSnap: MachOSnapshot?
             var exifSnap: ExifSnapshot?
-            var mediaSnap: MediaSnapshot?
             var pdfSnap: PdfSnapshot?
+            var needsMedia = false
 
-            // Never materialize cloud dataless files
             if !forensics.isDataless {
                 if forensics.kind == VELO_KIND_REGULAR || forensics.kind == VELO_KIND_DIRECTORY {
                     machoSnap = Self.loadMachO(path: path)
@@ -406,26 +422,28 @@ public final class DeepMetadataInspectorViewController: NSViewController {
                     if let ut = utType, ut.conforms(to: .image) {
                         exifSnap = Self.loadExif(url: url)
                     } else if let ut = utType, ut.conforms(to: .audiovisualContent) {
-                        mediaSnap = await Self.loadMedia(url: url)
+                        needsMedia = true
                     } else if let ut = utType, ut.conforms(to: .pdf) {
                         pdfSnap = Self.loadPdf(url: url)
                     }
                 }
             }
 
-            await MainActor.run {
-                guard let self, self.inspectGeneration == gen else { return }
-                self.renderDomainTab(
-                    isDataless: forensics.isDataless,
-                    git: gitSnap,
-                    macho: machoSnap,
-                    exif: exifSnap,
-                    media: mediaSnap,
-                    pdf: pdfSnap
-                )
+            Task { [weak self] in
+                let mediaSnap: MediaSnapshot? = needsMedia ? await Self.loadMedia(url: url) : nil
+                await MainActor.run {
+                    guard let self, self.inspectGeneration == gen else { return }
+                    self.renderDomainTab(
+                        isDataless: forensics.isDataless,
+                        git: gitSnap,
+                        macho: machoSnap,
+                        exif: exifSnap,
+                        media: mediaSnap,
+                        pdf: pdfSnap
+                    )
+                }
             }
         }
-        activeTasks.append(tDomain)
 
         // Auto-hash regular non-dataless files up to 64 MiB; larger files computed on demand
         if forensics.isDataless {
@@ -446,9 +464,9 @@ public final class DeepMetadataInspectorViewController: NSViewController {
 
     private func runHashTask(path: String, gen: UInt64) {
         hashStatusLabel.stringValue = "Computing BLAKE3 / SHA-256 / CRC32C..."
-        let tHash = Task.detached(priority: .utility) { [weak self] in
+        VeloBackgroundQueues.forensics.async { [weak self] in
             let snap = Self.loadHashes(path: path)
-            await MainActor.run {
+            Task { @MainActor [weak self] in
                 guard let self, self.inspectGeneration == gen else { return }
                 if let snap {
                     self.applyHashes(snap)
@@ -457,7 +475,6 @@ public final class DeepMetadataInspectorViewController: NSViewController {
                 }
             }
         }
-        activeTasks.append(tHash)
     }
 
     // MARK: Background C/Framework Workers (nonisolated)
@@ -1084,6 +1101,9 @@ public final class DeepMetadataInspectorViewController: NSViewController {
         let idx = sender.selectedSegment
         if idx >= 0 && idx < tabView.numberOfTabViewItems {
             tabView.selectTabViewItem(at: idx)
+            if idx == 3, let url = currentURL, openFDsLoadedForGen != inspectGeneration {
+                loadOpenFDsAsync(path: url.path, gen: inspectGeneration)
+            }
         }
     }
 
@@ -1307,37 +1327,33 @@ public final class DeepMetadataInspectorViewController: NSViewController {
 
     @objc private func onRefreshPids(_ sender: Any?) {
         guard let url = currentURL else { return }
-        let gen = inspectGeneration
-        let path = url.path
-        let t = Task.detached(priority: .utility) { [weak self] in
-            let fds = Self.loadOpenFDs(path: path)
-            await MainActor.run {
-                guard let self, self.inspectGeneration == gen else { return }
-                self.currentOpenFDs = fds
-                self.pidTable.reloadData()
-            }
-        }
-        activeTasks.append(t)
+        loadOpenFDsAsync(path: url.path, gen: inspectGeneration)
     }
 
     // MARK: UI Construction
 
     private func buildUI(in root: NSView) {
-        titleLabel.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         titleLabel.lineBreakMode = .byTruncatingMiddle
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         subtitleLabel.font = InspectorFormatting.monoSmall
         subtitleLabel.textColor = .secondaryLabelColor
         subtitleLabel.lineBreakMode = .byTruncatingMiddle
+        subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         badgeStack.orientation = .horizontal
         badgeStack.spacing = 6
 
         tabSegment.selectedSegment = 0
         tabSegment.segmentStyle = .texturedRounded
+        tabSegment.controlSize = .small
+        tabSegment.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tabSegment.target = self
         tabSegment.action = #selector(onTabChanged(_:))
 
         tabView.tabViewType = .noTabsNoBorder
+        tabView.setContentHuggingPriority(.defaultLow, for: .vertical)
+        tabView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tabView.addTabViewItem(makeTabItem(id: "general", view: buildGeneralTab()))
         tabView.addTabViewItem(makeTabItem(id: "domain", view: buildDomainTab()))
         tabView.addTabViewItem(makeTabItem(id: "xattr", view: buildXattrAndHashTab()))
@@ -1346,15 +1362,15 @@ public final class DeepMetadataInspectorViewController: NSViewController {
         let mainStack = NSStackView(views: [titleLabel, subtitleLabel, badgeStack, tabSegment, tabView])
         mainStack.orientation = .vertical
         mainStack.alignment = .leading
-        mainStack.spacing = 8
+        mainStack.spacing = 6
         mainStack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(mainStack)
 
         NSLayoutConstraint.activate([
-            mainStack.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
-            mainStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
-            mainStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
-            mainStack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+            mainStack.topAnchor.constraint(equalTo: root.topAnchor, constant: 8),
+            mainStack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 10),
+            mainStack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -10),
+            mainStack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -8),
             tabSegment.widthAnchor.constraint(equalTo: mainStack.widthAnchor),
             tabView.widthAnchor.constraint(equalTo: mainStack.widthAnchor)
         ])
@@ -1581,8 +1597,10 @@ public final class DeepMetadataInspectorViewController: NSViewController {
 
     private func wrapInScrollView(_ content: NSView) -> NSScrollView {
         content.translatesAutoresizingMaskIntoConstraints = false
+        content.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         let clip = NSClipView()
         clip.drawsBackground = false
@@ -1594,11 +1612,11 @@ public final class DeepMetadataInspectorViewController: NSViewController {
         scroll.documentView = container
 
         NSLayoutConstraint.activate([
-            content.topAnchor.constraint(equalTo: container.topAnchor, constant: 6),
+            content.topAnchor.constraint(equalTo: container.topAnchor, constant: 4),
             content.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 2),
             content.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -2),
-            content.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -6),
-            container.widthAnchor.constraint(equalTo: scroll.widthAnchor)
+            content.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -4),
+            container.widthAnchor.constraint(equalTo: clip.widthAnchor)
         ])
         return scroll
     }
@@ -1614,6 +1632,8 @@ public final class DeepMetadataInspectorViewController: NSViewController {
         lbl.font = mono ? InspectorFormatting.monoSmall : InspectorFormatting.valueFont
         lbl.isSelectable = true
         lbl.lineBreakMode = .byTruncatingMiddle
+        lbl.maximumNumberOfLines = 1
+        lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return lbl
     }
 

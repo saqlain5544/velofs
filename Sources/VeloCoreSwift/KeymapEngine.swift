@@ -168,10 +168,6 @@ public final class KeymapEngine {
 
         // 3. Mode-specific routing when in FUZZY or RENAME
         if mode == .fuzzy || mode == .rename {
-            if stroke.key == "Return" && !stroke.command {
-                setMode(.normal)
-                return .command(mode == .fuzzy ? "fuzzy.commit" : "rename.commit")
-            }
             return .passThrough
         }
 
@@ -218,6 +214,12 @@ public final class KeymapEngine {
         let k = stroke.key.lowercased()
         switch (k, stroke.shift, stroke.option) {
         case ("k", false, false): return .command("app.commandPalette")
+        case ("l", false, false): return .command("nav.goToPath")
+        case ("o", false, false): return .command("file.open")
+        case ("down", false, false): return .command("file.open")
+        case ("up", false, false): return .command("nav.up")
+        case ("[", false, false): return .command("nav.back")
+        case ("]", false, false): return .command("nav.forward")
         case ("t", false, false): return .command("tab.new")
         case ("w", false, false): return .command("tab.close")
         case ("d", false, false): return .command("pane.toggleDual")
@@ -226,6 +228,7 @@ public final class KeymapEngine {
         case ("3", false, false): return .command("layout.dualPane")
         case ("4", false, false): return .command("layout.grid")
         case ("p", false, true):  return .command("preview.toggle")
+        case ("i", false, true):  return .command("inspector.toggle")
         case ("s", false, false) where stroke.control: return .command("sidebar.toggle")
         case ("f", true, false):  return .command("app.contentSearch")
         case ("f", false, false): return .enterFuzzy(initialQuery: "", globalScope: false)
@@ -254,7 +257,7 @@ public final class KeymapEngine {
             case "Return":
                 return returnKeyAction == .rename ? .enterRename : .command("file.open")
             case "Space":
-                return .command("preview.toggle")
+                return .command("preview.zen")
             case "/":
                 setMode(.fuzzy)
                 return .enterFuzzy(initialQuery: "", globalScope: false)

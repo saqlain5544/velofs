@@ -119,6 +119,7 @@ final class DocumentMedia3DPreviewView: NSView {
 
     private func setupUI() {
         contentStack.orientation = .vertical
+        contentStack.alignment = .leading
         contentStack.spacing = 0
         contentStack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(contentStack)
@@ -189,21 +190,37 @@ final class DocumentMedia3DPreviewView: NSView {
 
     private func setupMarkup() {
         markupModeSeg.selectedSegment = 0
+        markupModeSeg.controlSize = .small
         markupModeSeg.target = self
         markupModeSeg.action = #selector(markupModeChanged)
 
         let bar = NSStackView(views: [markupModeSeg, NSView()])
         bar.orientation = .horizontal
+        bar.alignment = .centerY
         bar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
 
         markupRenderedText.isEditable = false
         markupRenderedText.isSelectable = true
-        markupRenderedText.textContainerInset = NSSize(width: 14, height: 14)
+        markupRenderedText.drawsBackground = false
+        markupRenderedText.isVerticallyResizable = true
+        markupRenderedText.isHorizontallyResizable = false
+        markupRenderedText.autoresizingMask = [.width]
+        markupRenderedText.minSize = NSSize(width: 0, height: 0)
+        markupRenderedText.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        markupRenderedText.textContainer?.widthTracksTextView = true
+        markupRenderedText.textContainerInset = NSSize(width: 14, height: 12)
+        markupRenderedScroll.drawsBackground = false
         markupRenderedScroll.documentView = markupRenderedText
         markupRenderedScroll.hasVerticalScroller = true
 
         markupRawText.isEditable = false
         markupRawText.isSelectable = true
+        markupRawText.isVerticallyResizable = true
+        markupRawText.isHorizontallyResizable = false
+        markupRawText.autoresizingMask = [.width]
+        markupRawText.minSize = NSSize(width: 0, height: 0)
+        markupRawText.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        markupRawText.textContainer?.widthTracksTextView = true
         markupRawText.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         markupRawText.backgroundColor = NSColor(calibratedWhite: 0.09, alpha: 1.0)
         markupRawText.textColor = NSColor(calibratedWhite: 0.90, alpha: 1.0)
@@ -219,6 +236,7 @@ final class DocumentMedia3DPreviewView: NSView {
 
         let root = NSStackView(views: [bar, split])
         root.orientation = .vertical
+        root.alignment = .leading
         root.spacing = 0
         root.translatesAutoresizingMaskIntoConstraints = false
         markupContainer.addSubview(root)
@@ -226,7 +244,9 @@ final class DocumentMedia3DPreviewView: NSView {
             root.topAnchor.constraint(equalTo: markupContainer.topAnchor),
             root.leadingAnchor.constraint(equalTo: markupContainer.leadingAnchor),
             root.trailingAnchor.constraint(equalTo: markupContainer.trailingAnchor),
-            root.bottomAnchor.constraint(equalTo: markupContainer.bottomAnchor)
+            root.bottomAnchor.constraint(equalTo: markupContainer.bottomAnchor),
+            bar.widthAnchor.constraint(equalTo: root.widthAnchor),
+            split.widthAnchor.constraint(equalTo: root.widthAnchor)
         ])
     }
 
@@ -308,6 +328,7 @@ final class DocumentMedia3DPreviewView: NSView {
             sub.removeFromSuperview()
         }
         contentStack.addArrangedSubview(view)
+        view.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
     }
 
     func clear() {
@@ -511,12 +532,102 @@ final class DocumentMedia3DPreviewView: NSView {
         return (peaks, rms, wf.peak_dbfs)
     }
 
-    private static func renderMarkupAttributedString(_ raw: String, ext: String) -> NSAttributedString {
-        if ext == "md" || ext == "markdown",
-           let attr = try? AttributedString(markdown: raw, options: .init(interpretedSyntax: .full)) {
-            let mut = NSMutableAttributedString(attributedString: NSAttributedString(attr))
-            mut.addAttributes([.foregroundColor: NSColor.labelColor], range: NSRange(location: 0, length: mut.length))
-            return mut
+    static func renderMarkupAttributedString(_ raw: String, ext: String) -> NSAttributedString {
+        if ext == "md" || ext == "markdown" {
+            let result = NSMutableAttributedString()
+            let lines = raw.components(separatedBy: .newlines)
+            var inCodeBlock = false
+            let bodyFont = NSFont.systemFont(ofSize: 12.5)
+            let codeFont = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+            let codeBg = NSColor(calibratedWhite: 0.14, alpha: 1.0)
+
+            for (idx, line) in lines.enumerated() {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("```") {
+                    inCodeBlock.toggle()
+                    continue
+                }
+
+                let para = NSMutableParagraphStyle()
+                para.lineSpacing = 3
+                para.paragraphSpacing = 4
+
+                if inCodeBlock {
+                    para.paragraphSpacing = 1
+                    result.append(NSAttributedString(string: line + "\n", attributes: [
+                        .font: codeFont,
+                        .foregroundColor: NSColor.systemTeal,
+                        .backgroundColor: codeBg,
+                        .paragraphStyle: para
+                    ]))
+                } else if trimmed.hasPrefix("# ") {
+                    para.paragraphSpacingBefore = idx > 0 ? 8 : 0
+                    para.paragraphSpacing = 6
+                    result.append(NSAttributedString(string: String(trimmed.dropFirst(2)) + "\n", attributes: [
+                        .font: NSFont.systemFont(ofSize: 17, weight: .bold),
+                        .foregroundColor: NSColor.labelColor,
+                        .paragraphStyle: para
+                    ]))
+                } else if trimmed.hasPrefix("## ") {
+                    para.paragraphSpacingBefore = 8
+                    para.paragraphSpacing = 4
+                    result.append(NSAttributedString(string: String(trimmed.dropFirst(3)) + "\n", attributes: [
+                        .font: NSFont.systemFont(ofSize: 14.5, weight: .semibold),
+                        .foregroundColor: NSColor.labelColor,
+                        .paragraphStyle: para
+                    ]))
+                } else if trimmed.hasPrefix("### ") {
+                    para.paragraphSpacingBefore = 6
+                    para.paragraphSpacing = 3
+                    result.append(NSAttributedString(string: String(trimmed.dropFirst(4)) + "\n", attributes: [
+                        .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+                        .foregroundColor: NSColor.secondaryLabelColor,
+                        .paragraphStyle: para
+                    ]))
+                } else if trimmed.hasPrefix("|") {
+                    // Markdown table row
+                    if trimmed.replacingOccurrences(of: "|", with: "").replacingOccurrences(of: "-", with: "").replacingOccurrences(of: ":", with: "").trimmingCharacters(in: .whitespaces).isEmpty {
+                        continue
+                    }
+                    para.paragraphSpacing = 2
+                    let cells = trimmed.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+                    let formatted = cells.joined(separator: "  │  ")
+                    result.append(NSAttributedString(string: formatted + "\n", attributes: [
+                        .font: NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular),
+                        .foregroundColor: NSColor.labelColor,
+                        .paragraphStyle: para
+                    ]))
+                } else if trimmed.isEmpty {
+                    result.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 6)]))
+                } else {
+                    let displayLine = trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ")
+                        ? "•  " + String(trimmed.dropFirst(2))
+                        : line
+                    if let inline = try? AttributedString(
+                        markdown: displayLine,
+                        options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+                    ) {
+                        let mut = NSMutableAttributedString(attributedString: NSAttributedString(inline))
+                        mut.addAttribute(.foregroundColor, value: NSColor.labelColor, range: NSRange(location: 0, length: mut.length))
+                        mut.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: mut.length))
+                        // Ensure base font on runs without explicit bold/italic/code traits
+                        mut.enumerateAttribute(.font, in: NSRange(location: 0, length: mut.length)) { val, range, _ in
+                            if val == nil {
+                                mut.addAttribute(.font, value: bodyFont, range: range)
+                            }
+                        }
+                        mut.append(NSAttributedString(string: "\n"))
+                        result.append(mut)
+                    } else {
+                        result.append(NSAttributedString(string: displayLine + "\n", attributes: [
+                            .font: bodyFont,
+                            .foregroundColor: NSColor.labelColor,
+                            .paragraphStyle: para
+                        ]))
+                    }
+                }
+            }
+            return result
         }
 
         // Org / LaTeX / fallback clean formatting

@@ -165,6 +165,7 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
 
     private func setupUI() {
         rootStack.orientation = .vertical
+        rootStack.alignment = .leading
         rootStack.spacing = 0
         rootStack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(rootStack)
@@ -182,8 +183,19 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
         setupHexUI()
     }
 
+    private func configureScrollableTextView(_ tv: NSTextView) {
+        tv.isVerticallyResizable = true
+        tv.isHorizontallyResizable = false
+        tv.autoresizingMask = [.width]
+        tv.minSize = NSSize(width: 0, height: 0)
+        tv.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        tv.textContainer?.widthTracksTextView = true
+    }
+
     private func setupArchiveUI() {
         archiveBanner.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+        archiveBanner.lineBreakMode = .byTruncatingTail
+        archiveBanner.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         archiveSafetyBanner.font = .systemFont(ofSize: 11, weight: .bold)
         archiveSafetyBanner.textColor = .systemRed
         archiveSafetyBanner.backgroundColor = NSColor.systemRed.withAlphaComponent(0.15)
@@ -192,13 +204,13 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
 
         let nameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("Name"))
         nameCol.title = "Entry"
-        nameCol.width = 280
+        nameCol.width = 180
         let sizeCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("Size"))
         sizeCol.title = "Size"
-        sizeCol.width = 90
+        sizeCol.width = 74
         let compCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("Comp"))
-        compCol.title = "Compressed"
-        compCol.width = 90
+        compCol.title = "Comp"
+        compCol.width = 74
         archiveOutline.addTableColumn(nameCol)
         archiveOutline.addTableColumn(sizeCol)
         archiveOutline.addTableColumn(compCol)
@@ -216,6 +228,7 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
         archiveSubPreviewText.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         archiveSubPreviewText.backgroundColor = NSColor(calibratedWhite: 0.09, alpha: 1.0)
         archiveSubPreviewText.textColor = NSColor(calibratedWhite: 0.90, alpha: 1.0)
+        configureScrollableTextView(archiveSubPreviewText)
         let subTextScroll = NSScrollView()
         subTextScroll.documentView = archiveSubPreviewText
         subTextScroll.hasVerticalScroller = true
@@ -225,6 +238,7 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
 
         let subPane = NSStackView(views: [subTextScroll, archiveSubPreviewImage])
         subPane.orientation = .vertical
+        subPane.alignment = .leading
         subPane.spacing = 0
 
         let split = NSStackView(views: [treeScroll, subPane])
@@ -234,11 +248,13 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
 
         let top = NSStackView(views: [archiveBanner, archiveSafetyBanner])
         top.orientation = .vertical
+        top.alignment = .leading
         top.spacing = 4
         top.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
 
         let stack = NSStackView(views: [top, split])
         stack.orientation = .vertical
+        stack.alignment = .leading
         stack.spacing = 0
         stack.translatesAutoresizingMaskIntoConstraints = false
         archiveContainer.addSubview(stack)
@@ -246,7 +262,11 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
             stack.topAnchor.constraint(equalTo: archiveContainer.topAnchor),
             stack.leadingAnchor.constraint(equalTo: archiveContainer.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: archiveContainer.trailingAnchor),
-            stack.bottomAnchor.constraint(equalTo: archiveContainer.bottomAnchor)
+            stack.bottomAnchor.constraint(equalTo: archiveContainer.bottomAnchor),
+            top.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            archiveBanner.widthAnchor.constraint(lessThanOrEqualTo: top.widthAnchor, constant: -20),
+            split.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            subTextScroll.widthAnchor.constraint(equalTo: subPane.widthAnchor)
         ])
     }
 
@@ -257,6 +277,7 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
         machoTextView.backgroundColor = NSColor(calibratedWhite: 0.09, alpha: 1.0)
         machoTextView.textColor = NSColor(calibratedWhite: 0.92, alpha: 1.0)
         machoTextView.textContainerInset = NSSize(width: 12, height: 12)
+        configureScrollableTextView(machoTextView)
 
         let scroll = NSScrollView()
         scroll.documentView = machoTextView
@@ -278,6 +299,7 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
 
         fontWaterfallText.isEditable = false
         fontWaterfallText.textContainerInset = NSSize(width: 10, height: 10)
+        configureScrollableTextView(fontWaterfallText)
         let wfScroll = NSScrollView()
         wfScroll.documentView = fontWaterfallText
         wfScroll.hasVerticalScroller = true
@@ -317,6 +339,7 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
         certTextView.backgroundColor = NSColor(calibratedWhite: 0.09, alpha: 1.0)
         certTextView.textColor = NSColor(calibratedWhite: 0.92, alpha: 1.0)
         certTextView.textContainerInset = NSSize(width: 12, height: 12)
+        configureScrollableTextView(certTextView)
 
         let scroll = NSScrollView()
         scroll.documentView = certTextView
@@ -381,12 +404,14 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
         stringsTextView.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
         stringsTextView.backgroundColor = NSColor(calibratedWhite: 0.09, alpha: 1.0)
         stringsTextView.textColor = NSColor(calibratedWhite: 0.90, alpha: 1.0)
+        configureScrollableTextView(stringsTextView)
         stringsScroll.documentView = stringsTextView
         stringsScroll.hasVerticalScroller = true
         stringsScroll.isHidden = true
 
         let stack = NSStackView(views: [bar, hexTableScroll, stringsScroll, endianLabel])
         stack.orientation = .vertical
+        stack.alignment = .leading
         stack.spacing = 0
         stack.translatesAutoresizingMaskIntoConstraints = false
         hexContainer.addSubview(stack)
@@ -395,6 +420,10 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
             stack.leadingAnchor.constraint(equalTo: hexContainer.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: hexContainer.trailingAnchor),
             stack.bottomAnchor.constraint(equalTo: hexContainer.bottomAnchor),
+            bar.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            hexTableScroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            stringsScroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            endianLabel.widthAnchor.constraint(equalTo: stack.widthAnchor),
             endianLabel.heightAnchor.constraint(equalToConstant: 36)
         ])
     }
@@ -405,6 +434,7 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
             sub.removeFromSuperview()
         }
         rootStack.addArrangedSubview(view)
+        view.widthAnchor.constraint(equalTo: rootStack.widthAnchor).isActive = true
     }
 
     func clear() {

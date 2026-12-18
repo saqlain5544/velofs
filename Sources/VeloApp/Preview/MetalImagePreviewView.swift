@@ -334,13 +334,19 @@ final class MetalImagePreviewView: NSView, MTKViewDelegate {
 
         let fitBtn = NSButton(title: "Fit", target: self, action: #selector(fitPressed))
         fitBtn.bezelStyle = .rounded
+        fitBtn.controlSize = .small
         let oneToOneBtn = NSButton(title: "1:1", target: self, action: #selector(oneToOnePressed))
         oneToOneBtn.bezelStyle = .rounded
+        oneToOneBtn.controlSize = .small
         let zoomInBtn = NSButton(title: "+", target: self, action: #selector(zoomInPressed))
         zoomInBtn.bezelStyle = .rounded
+        zoomInBtn.controlSize = .small
         let zoomOutBtn = NSButton(title: "-", target: self, action: #selector(zoomOutPressed))
         zoomOutBtn.bezelStyle = .rounded
+        zoomOutBtn.controlSize = .small
 
+        checkerButton.title = "Alpha"
+        checkerButton.controlSize = .small
         checkerButton.state = .on
         checkerButton.target = self
         checkerButton.action = #selector(checkerToggled)
@@ -353,25 +359,41 @@ final class MetalImagePreviewView: NSView, MTKViewDelegate {
         gammaSlider.controlSize = .small
 
         let expLabel = NSTextField(labelWithString: "EV")
-        expLabel.font = .systemFont(ofSize: 11)
+        expLabel.font = .systemFont(ofSize: 10.5)
+        expLabel.textColor = .secondaryLabelColor
         let gamLabel = NSTextField(labelWithString: "Gamma")
-        gamLabel.font = .systemFont(ofSize: 11)
+        gamLabel.font = .systemFont(ofSize: 10.5)
+        gamLabel.textColor = .secondaryLabelColor
 
-        infoLabel.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        infoLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
         infoLabel.textColor = .secondaryLabelColor
+        infoLabel.lineBreakMode = .byTruncatingTail
+        infoLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let topBar = NSStackView(views: [
-            fitBtn, oneToOneBtn, zoomOutBtn, zoomInBtn,
-            checkerButton, expLabel, exposureSlider, gamLabel, gammaSlider,
-            NSView(), infoLabel
+        let row1 = NSStackView(views: [
+            fitBtn, oneToOneBtn, zoomOutBtn, zoomInBtn, checkerButton, NSView(), infoLabel
         ])
-        topBar.orientation = .horizontal
-        topBar.spacing = 8
-        topBar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
-        exposureSlider.widthAnchor.constraint(equalToConstant: 80).isActive = true
-        gammaSlider.widthAnchor.constraint(equalToConstant: 80).isActive = true
+        row1.orientation = .horizontal
+        row1.alignment = .centerY
+        row1.spacing = 6
+
+        let row2 = NSStackView(views: [
+            expLabel, exposureSlider, gamLabel, gammaSlider, NSView()
+        ])
+        row2.orientation = .horizontal
+        row2.alignment = .centerY
+        row2.spacing = 6
+        exposureSlider.widthAnchor.constraint(equalToConstant: 84).isActive = true
+        gammaSlider.widthAnchor.constraint(equalToConstant: 84).isActive = true
+
+        let topBar = NSStackView(views: [row1, row2])
+        topBar.orientation = .vertical
+        topBar.alignment = .leading
+        topBar.spacing = 4
+        topBar.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
 
         playButton.bezelStyle = .rounded
+        playButton.controlSize = .small
         playButton.target = self
         playButton.action = #selector(togglePlayAnimation)
         frameSlider.target = self
@@ -392,6 +414,7 @@ final class MetalImagePreviewView: NSView, MTKViewDelegate {
 
         let rootStack = NSStackView(views: [topBar, canvasView, animBar, histogramView])
         rootStack.orientation = .vertical
+        rootStack.alignment = .leading
         rootStack.spacing = 0
         rootStack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(rootStack)
@@ -404,7 +427,13 @@ final class MetalImagePreviewView: NSView, MTKViewDelegate {
             rootStack.leadingAnchor.constraint(equalTo: leadingAnchor),
             rootStack.trailingAnchor.constraint(equalTo: trailingAnchor),
             rootStack.bottomAnchor.constraint(equalTo: bottomAnchor),
-            histogramView.heightAnchor.constraint(equalToConstant: 46),
+            topBar.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            row1.widthAnchor.constraint(equalTo: topBar.widthAnchor, constant: -20),
+            row2.widthAnchor.constraint(equalTo: topBar.widthAnchor, constant: -20),
+            canvasView.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            animBar.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            histogramView.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            histogramView.heightAnchor.constraint(equalToConstant: 44),
             loupeLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             loupeLabel.bottomAnchor.constraint(equalTo: histogramView.topAnchor, constant: -10)
         ])
@@ -558,20 +587,59 @@ final class MetalImagePreviewView: NSView, MTKViewDelegate {
         texDesc.usage = [.shaderRead]
         guard let tex = device.makeTexture(descriptor: texDesc) else { return }
 
-        // Render into linear extended sRGB float16 buffer for EDR/HDR fidelity
+        // Render into 32-bit float extended linear sRGB (universally supported by CoreGraphics for EDR/HDR)
+        // and pack into IEEE-754 Float16 for the .rgba16Float Metal texture, falling back to rgba8 if needed.
         let rowBytes = w * 8
-        var fp16 = [UInt16](repeating: 0, count: w * h * 4)
+        let totalChannels = w * h * 4
+        var fp16 = [UInt16](repeating: 0, count: totalChannels)
+
+        var fp32 = [Float](repeating: 0, count: totalChannels)
+        var drewFloat32 = false
         if let extLin = CGColorSpace(name: CGColorSpace.extendedLinearSRGB),
-           let ctx16 = CGContext(
-               data: &fp16,
+           let ctx32 = CGContext(
+               data: &fp32,
                width: w,
                height: h,
-               bitsPerComponent: 16,
-               bytesPerRow: rowBytes,
+               bitsPerComponent: 32,
+               bytesPerRow: w * 16,
                space: extLin,
-               bitmapInfo: CGBitmapInfo.floatComponents.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+               bitmapInfo: CGBitmapInfo.floatComponents.rawValue
+                   | CGBitmapInfo.byteOrder32Little.rawValue
+                   | CGImageAlphaInfo.premultipliedLast.rawValue
            ) {
-            ctx16.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            ctx32.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            drewFloat32 = true
+        }
+
+        if drewFloat32 {
+            // Un-premultiply RGB so fragment shader alpha blending matches exact straight alpha
+            for p in stride(from: 0, to: totalChannels, by: 4) {
+                let a = fp32[p + 3]
+                if a > 0.0001 && a < 0.9999 {
+                    let invA = 1.0 / a
+                    fp16[p]     = Float16(fp32[p] * invA).bitPattern
+                    fp16[p + 1] = Float16(fp32[p + 1] * invA).bitPattern
+                    fp16[p + 2] = Float16(fp32[p + 2] * invA).bitPattern
+                    fp16[p + 3] = Float16(a).bitPattern
+                } else {
+                    fp16[p]     = Float16(fp32[p]).bitPattern
+                    fp16[p + 1] = Float16(fp32[p + 1]).bitPattern
+                    fp16[p + 2] = Float16(fp32[p + 2]).bitPattern
+                    fp16[p + 3] = Float16(a).bitPattern
+                }
+            }
+        } else {
+            // Guaranteed fallback from RGBA8 sRGB buffer
+            for p in stride(from: 0, to: totalChannels, by: 4) {
+                let r = Float(rgba8[p]) / 255.0
+                let g = Float(rgba8[p + 1]) / 255.0
+                let b = Float(rgba8[p + 2]) / 255.0
+                let a = Float(rgba8[p + 3]) / 255.0
+                fp16[p]     = Float16(powf(r, 2.2)).bitPattern
+                fp16[p + 1] = Float16(powf(g, 2.2)).bitPattern
+                fp16[p + 2] = Float16(powf(b, 2.2)).bitPattern
+                fp16[p + 3] = Float16(a).bitPattern
+            }
         }
         fp16.withUnsafeBytes { ptr in
             if let base = ptr.baseAddress {

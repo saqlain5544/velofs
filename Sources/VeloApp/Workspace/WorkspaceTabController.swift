@@ -14,10 +14,11 @@ public final class WorkspaceTabController: NSViewController, NSTableViewDataSour
 
     public var onDirectoryChanged: ((URL, Bool, Bool) -> Void)?
     public var onLayoutChanged: ((VeloLayoutMode) -> Void)?
-    public var onSelectionChanged: (([BrowserFileItem], OpaquePointer?) -> Void)?
+    public var onSelectionChanged: (([BrowserFileItem], VeloArenaHandle?) -> Void)?
     public var onRequestCommand: ((String, [BrowserFileItem]) -> Void)?
     public var onOpenFile: ((URL) -> Void)?
 
+    private let initialDirectory: URL
     private var tabs: [TabSession] = []
     private var activeTabIndex: Int = 0
 
@@ -35,7 +36,8 @@ public final class WorkspaceTabController: NSViewController, NSTableViewDataSour
     public let statusBar = StatusChordBarView(frame: .zero)
     private weak var activeHostedView: NSView?
 
-    public init() {
+    public init(initialDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        self.initialDirectory = initialDirectory
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -49,7 +51,7 @@ public final class WorkspaceTabController: NSViewController, NSTableViewDataSour
         root.wantsLayer = true
         self.view = root
         setupUI(in: root)
-        openNewTab(at: FileManager.default.homeDirectoryForCurrentUser)
+        openNewTab(at: initialDirectory)
     }
 
     private func setupUI(in root: NSView) {
@@ -215,10 +217,7 @@ public final class WorkspaceTabController: NSViewController, NSTableViewDataSour
 
     public func closeActiveTab() {
         guard tabs.count > 1 else { return }
-        let removed = tabs.remove(at: activeTabIndex)
-        removed.primaryPane.arena?.destroy()
-        removed.dualSplitVC?.leftPane.arena?.destroy()
-        removed.dualSplitVC?.rightPane.arena?.destroy()
+        _ = tabs.remove(at: activeTabIndex)
         let nextIdx = min(activeTabIndex, tabs.count - 1)
         selectTab(at: nextIdx)
     }
@@ -246,7 +245,7 @@ public final class WorkspaceTabController: NSViewController, NSTableViewDataSour
         if let pane = activePane {
             onDirectoryChanged?(pane.currentDirectory, pane.canGoBack, pane.canGoForward)
             onLayoutChanged?(tab.layoutMode)
-            onSelectionChanged?(pane.selectedItems(), pane.arena?.rawPointer)
+            onSelectionChanged?(pane.selectedItems(), pane.arena)
         }
     }
 
@@ -263,7 +262,7 @@ public final class WorkspaceTabController: NSViewController, NSTableViewDataSour
                 dual.onActivePaneChanged = { [weak self] pane in
                     guard let self else { return }
                     self.onDirectoryChanged?(pane.currentDirectory, pane.canGoBack, pane.canGoForward)
-                    self.onSelectionChanged?(pane.selectedItems(), pane.arena?.rawPointer)
+                    self.onSelectionChanged?(pane.selectedItems(), pane.arena)
                 }
                 tabs[activeTabIndex].dualSplitVC = dual
             }
@@ -315,9 +314,9 @@ public final class WorkspaceTabController: NSViewController, NSTableViewDataSour
         contentPanelHeightConstraint?.constant = 180
 
         let rootPath = rootDir.path
-        Task.detached(priority: .userInitiated) { [weak self] in
+        VeloBackgroundQueues.vfsIO.async { [weak self] in
             let output = try? VeloVFS.contentSearch(rootOrFile: rootPath, pattern: pattern, useRegex: false, caseSensitive: false, maxMatches: 1000)
-            await MainActor.run { [weak self] in
+            Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.contentMatches = output?.matches ?? []
                 if let out = output {
@@ -362,7 +361,7 @@ public final class WorkspaceTabController: NSViewController, NSTableViewDataSour
         }
         pane.onSelectionChanged = { [weak self, weak pane] sel in
             guard let self, let pane, self.activePane === pane else { return }
-            self.onSelectionChanged?(sel, pane.arena?.rawPointer)
+            self.onSelectionChanged?(sel, pane.arena)
         }
         pane.onTelemetryUpdated = { [weak self, weak pane] total, selCount, selBytes, indexed, fuzzyMs in
             guard let self, let pane, self.activePane === pane else { return }
