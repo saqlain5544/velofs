@@ -168,6 +168,7 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
         rootStack.alignment = .leading
         rootStack.spacing = 0
         rootStack.translatesAutoresizingMaskIntoConstraints = false
+        rootStack.veloAllowSplitResize()
         addSubview(rootStack)
         NSLayoutConstraint.activate([
             rootStack.topAnchor.constraint(equalTo: topAnchor),
@@ -240,23 +241,27 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
         subPane.orientation = .vertical
         subPane.alignment = .leading
         subPane.spacing = 0
+        subPane.veloAllowSplitResize()
 
         let split = NSStackView(views: [treeScroll, subPane])
         split.orientation = .horizontal
         split.distribution = .fillEqually
         split.spacing = 1
+        split.veloAllowSplitResize()
 
         let top = NSStackView(views: [archiveBanner, archiveSafetyBanner])
         top.orientation = .vertical
         top.alignment = .leading
         top.spacing = 4
         top.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        top.veloAllowSplitResize()
 
         let stack = NSStackView(views: [top, split])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 0
         stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.veloAllowSplitResize()
         archiveContainer.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: archiveContainer.topAnchor),
@@ -296,6 +301,7 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
         fontHeaderLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         fontAxesStack.orientation = .vertical
         fontAxesStack.spacing = 4
+        fontAxesStack.veloAllowSplitResize()
 
         fontWaterfallText.isEditable = false
         fontWaterfallText.textContainerInset = NSSize(width: 10, height: 10)
@@ -312,17 +318,20 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
         split.orientation = .horizontal
         split.distribution = .fillEqually
         split.spacing = 4
+        split.veloAllowSplitResize()
 
         let top = NSStackView(views: [fontHeaderLabel, fontAxesStack])
         top.orientation = .vertical
         top.alignment = .leading
         top.spacing = 6
         top.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 6, right: 10)
+        top.veloAllowSplitResize()
 
         let stack = NSStackView(views: [top, split])
         stack.orientation = .vertical
         stack.spacing = 0
         stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.veloAllowSplitResize()
         fontContainer.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: fontContainer.topAnchor),
@@ -365,12 +374,15 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
         stringsSearchField.target = self
         stringsSearchField.action = #selector(filterStringsChanged)
         stringsSearchField.isHidden = true
-        stringsSearchField.widthAnchor.constraint(equalToConstant: 200).isActive = true
+        let sfW = stringsSearchField.widthAnchor.constraint(equalToConstant: 160)
+        sfW.priority = .defaultHigh
+        sfW.isActive = true
 
         let bar = NSStackView(views: [hexModeSeg, stringsSearchField, NSView(), hexInfoLabel])
         bar.orientation = .horizontal
         bar.spacing = 8
         bar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        bar.veloAllowSplitResize()
 
         let offCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("Offset"))
         offCol.title = "Offset"
@@ -414,6 +426,7 @@ final class ArchiveMachOFontCertHexPreviewView: NSView, NSOutlineViewDataSource,
         stack.alignment = .leading
         stack.spacing = 0
         stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.veloAllowSplitResize()
         hexContainer.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: hexContainer.topAnchor),

@@ -27,6 +27,9 @@ public struct BrowserFileItem: Sendable, Equatable, Hashable {
     public let kindDescription: String
     public let ext: String
     public let matchPositions: [UInt16]
+    public let relativeSubpath: String?
+    public let contentMatchLine: UInt64?
+    public let contentMatchPreview: String?
 
     public init(
         url: URL,
@@ -51,7 +54,10 @@ public struct BrowserFileItem: Sendable, Equatable, Hashable {
         finderTags: [String] = [],
         kindDescription: String = "File",
         ext: String = "",
-        matchPositions: [UInt16] = []
+        matchPositions: [UInt16] = [],
+        relativeSubpath: String? = nil,
+        contentMatchLine: UInt64? = nil,
+        contentMatchPreview: String? = nil
     ) {
         self.url = url
         self.name = name
@@ -76,6 +82,9 @@ public struct BrowserFileItem: Sendable, Equatable, Hashable {
         self.kindDescription = kindDescription
         self.ext = ext
         self.matchPositions = matchPositions
+        self.relativeSubpath = relativeSubpath
+        self.contentMatchLine = contentMatchLine
+        self.contentMatchPreview = contentMatchPreview
     }
 
     public init(dirEntry entry: VeloDirEntryItem, parentURL: URL, nodeID: UInt32 = VELO_NODE_INVALID, gitStatus: VeloGitStatus = VELO_GIT_NONE) {
@@ -125,10 +134,32 @@ public struct BrowserFileItem: Sendable, Equatable, Hashable {
         )
     }
 
-    public init(nodeEntry entry: VeloNodeEntry, fullPath: String, matchPositions: [UInt16] = []) {
+    public init(
+        nodeEntry entry: VeloNodeEntry,
+        fullPath: String,
+        matchPositions: [UInt16] = [],
+        relativeTo rootPath: String? = nil,
+        contentMatchLine: UInt64? = nil,
+        contentMatchPreview: String? = nil
+    ) {
         let itemURL = URL(fileURLWithPath: fullPath, isDirectory: entry.isDirectory)
         let extStr = entry.isDirectory && !entry.isAppBundle ? "" : itemURL.pathExtension.lowercased()
         let kindStr = entry.isAppBundle ? "Application" : (entry.isDirectory ? "Folder" : (extStr.isEmpty ? "File" : "\(extStr.uppercased()) File"))
+
+        var relDir: String? = nil
+        if let rootPath {
+            let parentPath = itemURL.deletingLastPathComponent().path
+            let normRoot = rootPath.hasSuffix("/") && rootPath.count > 1 ? String(rootPath.dropLast()) : rootPath
+            if parentPath != normRoot {
+                let prefix = normRoot == "/" ? "/" : normRoot + "/"
+                if parentPath.hasPrefix(prefix) {
+                    relDir = String(parentPath.dropFirst(prefix.count))
+                } else {
+                    relDir = parentPath
+                }
+            }
+        }
+
         self.init(
             url: itemURL,
             name: entry.name,
@@ -152,7 +183,10 @@ public struct BrowserFileItem: Sendable, Equatable, Hashable {
             finderTags: [],
             kindDescription: kindStr,
             ext: extStr,
-            matchPositions: matchPositions
+            matchPositions: matchPositions,
+            relativeSubpath: relDir,
+            contentMatchLine: contentMatchLine,
+            contentMatchPreview: contentMatchPreview
         )
     }
 }

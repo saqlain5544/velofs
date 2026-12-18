@@ -57,6 +57,7 @@ final class TabularSQLitePreviewView: NSView, NSTableViewDataSource, NSTableView
         topBar.orientation = .horizontal
         topBar.spacing = 8
         topBar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 4, right: 10)
+        topBar.veloAllowSplitResize()
 
         pillsStack.orientation = .horizontal
         pillsStack.spacing = 6
@@ -96,6 +97,7 @@ final class TabularSQLitePreviewView: NSView, NSTableViewDataSource, NSTableView
         paginationBar.alignment = .centerY
         paginationBar.spacing = 6
         paginationBar.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
+        paginationBar.veloAllowSplitResize()
 
         tableView.dataSource = self
         tableView.delegate = self
@@ -113,6 +115,7 @@ final class TabularSQLitePreviewView: NSView, NSTableViewDataSource, NSTableView
         root.alignment = .leading
         root.spacing = 0
         root.translatesAutoresizingMaskIntoConstraints = false
+        root.veloAllowSplitResize()
         addSubview(root)
 
         NSLayoutConstraint.activate([

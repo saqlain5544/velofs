@@ -158,8 +158,9 @@ public final class PreferencesStudioWindowController: NSWindowController {
         container.addSubview(grid)
 
         NSLayoutConstraint.activate([
-            grid.topAnchor.constraint(equalTo: container.topAnchor, constant: 24),
-            grid.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 24),
+            grid.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            grid.topAnchor.constraint(equalTo: container.topAnchor, constant: 28),
+            grid.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 24),
             grid.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -24)
         ])
 
@@ -201,8 +202,10 @@ public final class PreferencesStudioWindowController: NSWindowController {
         container.addSubview(grid)
 
         NSLayoutConstraint.activate([
-            grid.topAnchor.constraint(equalTo: container.topAnchor, constant: 24),
-            grid.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 24)
+            grid.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            grid.topAnchor.constraint(equalTo: container.topAnchor, constant: 28),
+            grid.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 24),
+            grid.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -24)
         ])
 
         item.view = container

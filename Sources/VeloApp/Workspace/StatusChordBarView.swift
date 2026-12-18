@@ -10,6 +10,7 @@ public final class StatusChordBarView: NSView {
     private let selectionLabel = NSTextField(labelWithString: "0 items")
     private let telemetryLabel = NSTextField(labelWithString: "Ready")
     private let topBorder = NSBox()
+    private var telemetryOverride: String?
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -36,22 +37,28 @@ public final class StatusChordBarView: NSView {
 
         profileBadge.font = VeloThemePalette.uiSmall
         profileBadge.textColor = .secondaryLabelColor
-        profileBadge.setContentHuggingPriority(.required, for: .horizontal)
+        profileBadge.lineBreakMode = .byTruncatingTail
+        profileBadge.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        profileBadge.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         hintsLabel.font = VeloThemePalette.monoSmall
         hintsLabel.textColor = .labelColor
         hintsLabel.lineBreakMode = .byTruncatingTail
-        hintsLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        hintsLabel.setContentCompressionResistancePriority(.fittingSizeCompression, for: .horizontal)
 
         selectionLabel.font = VeloThemePalette.monoDigitSmall
         selectionLabel.textColor = .secondaryLabelColor
         selectionLabel.alignment = .right
-        selectionLabel.setContentHuggingPriority(.required, for: .horizontal)
+        selectionLabel.lineBreakMode = .byTruncatingTail
+        selectionLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        selectionLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         telemetryLabel.font = VeloThemePalette.monoDigitSmall
         telemetryLabel.textColor = .tertiaryLabelColor
         telemetryLabel.alignment = .right
-        telemetryLabel.setContentHuggingPriority(.required, for: .horizontal)
+        telemetryLabel.lineBreakMode = .byTruncatingTail
+        telemetryLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        telemetryLabel.setContentCompressionResistancePriority(.fittingSizeCompression, for: .horizontal)
 
         let stack = NSStackView(views: [
             modeBadge,
@@ -66,6 +73,7 @@ public final class StatusChordBarView: NSView {
         stack.spacing = 10
         stack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
         stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.veloAllowSplitResize()
         addSubview(stack)
 
         NSLayoutConstraint.activate([
@@ -119,6 +127,13 @@ public final class StatusChordBarView: NSView {
         hintsLabel.stringValue = message
     }
 
+    public func updateTelemetryOverride(_ text: String?) {
+        self.telemetryOverride = text
+        if let text, !text.isEmpty {
+            telemetryLabel.stringValue = text
+        }
+    }
+
     public func updateSelectionStats(
         totalItems: Int,
         selectedCount: Int,
@@ -133,7 +148,9 @@ public final class StatusChordBarView: NSView {
             selectionLabel.stringValue = "\(totalItems) items"
         }
 
-        if let fuzzyMs {
+        if let override = telemetryOverride, !override.isEmpty {
+            telemetryLabel.stringValue = override
+        } else if let fuzzyMs {
             telemetryLabel.stringValue = String(format: "%u indexed · Fuzzy %.1f ms", indexedCount, fuzzyMs)
         } else {
             telemetryLabel.stringValue = "\(indexedCount) indexed"

@@ -554,18 +554,32 @@ static void velo_search_single_file(
     bool case_sensitive,
     const regex_t *re,
     size_t page_size,
+    bool stop_after_first,
     size_t max_matches,
+    const volatile int *cancel_flag,
     atomic_size_t *shared_match_count,
     VeloMatchVec *out_vec,
     size_t *out_scanned,
     size_t *out_skipped_dataless,
     size_t *out_skipped_binary
 ) {
-    if (atomic_load_explicit(shared_match_count, memory_order_relaxed) >= max_matches) {
+    if ((cancel_flag && *cancel_flag != 0) ||
+        atomic_load_explicit(shared_match_count, memory_order_relaxed) >= max_matches) {
         return;
     }
 
-    int fd = open(item->path, O_RDONLY | O_NOFOLLOW);
+    /* Safety pre-check BEFORE open(): never touch SF_DATALESS iCloud stubs or blocking FIFOs/devices */
+    struct stat lst;
+    if (lstat(item->path, &lst) != 0) return;
+    if ((lst.st_flags & SF_DATALESS) != 0) {
+        (*out_skipped_dataless)++;
+        return;
+    }
+    if (!S_ISREG(lst.st_mode)) {
+        return;
+    }
+
+    int fd = open(item->path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return;
 
     struct stat st;
@@ -583,6 +597,8 @@ static void velo_search_single_file(
         return;
     }
 
+    size_t initial_vec_count = out_vec->count;
+
     uint64_t file_size = (uint64_t)st.st_size;
     if (file_size == 0u) {
         (*out_scanned)++;
@@ -597,7 +613,11 @@ static void velo_search_single_file(
     bool counted_scan = false;
 
     while (cursor < file_size) {
-        if (atomic_load_explicit(shared_match_count, memory_order_relaxed) >= max_matches) {
+        if ((cancel_flag && *cancel_flag != 0) ||
+            atomic_load_explicit(shared_match_count, memory_order_relaxed) >= max_matches) {
+            break;
+        }
+        if (stop_after_first && out_vec->count > initial_vec_count) {
             break;
         }
 
@@ -680,6 +700,16 @@ static void velo_search_single_file(
             }
         }
 
+        size_t chunk_max = max_matches;
+        if (stop_after_first) {
+            /* Only need 1 match for this file; cap local check cleanly */
+            if (out_vec->count > initial_vec_count) {
+                if (used_mmap) munmap(mapped, map_len);
+                else free(heap_buf);
+                break;
+            }
+        }
+
         if (use_regex) {
             velo_search_chunk_regex(
                 item->path,
@@ -689,7 +719,7 @@ static void velo_search_single_file(
                 re,
                 &line_num,
                 &line_start_abs,
-                max_matches,
+                chunk_max,
                 shared_match_count,
                 out_vec);
         } else {
@@ -707,15 +737,28 @@ static void velo_search_single_file(
                 &line_num,
                 &line_start_abs,
                 &counted_pos,
-                max_matches,
+                chunk_max,
                 shared_match_count,
                 out_vec);
-            velo_advance_line_state(
-                buf, counted_pos, scan_end, cursor, &line_num, &line_start_abs);
+            if (!stop_after_first || out_vec->count == initial_vec_count) {
+                velo_advance_line_state(
+                    buf, counted_pos, scan_end, cursor, &line_num, &line_start_abs);
+            }
         }
 
         if (used_mmap) munmap(mapped, map_len);
         else free(heap_buf);
+
+        if (stop_after_first && out_vec->count > initial_vec_count) {
+            /* Trim extra matches from this chunk beyond first match for this file */
+            while (out_vec->count > initial_vec_count + 1u) {
+                out_vec->count--;
+                free(out_vec->items[out_vec->count].file_path);
+                free(out_vec->items[out_vec->count].line_preview);
+                atomic_fetch_sub_explicit(shared_match_count, 1u, memory_order_relaxed);
+            }
+            break;
+        }
 
         cursor += scan_end;
     }
@@ -723,31 +766,30 @@ static void velo_search_single_file(
     close(fd);
 }
 
-int velo_content_search(
-    const char *root_or_file,
+static int velo_content_search_filelist_internal(
+    const VeloFileList *files,
+    size_t pre_skipped_dataless,
     const char *pattern,
     bool use_regex,
     bool case_sensitive,
+    bool stop_after_first_match_per_file,
     size_t max_matches,
+    const volatile int *cancel_flag,
+    uint64_t t_start,
     VeloContentResults *out_results
 ) {
-    if (!out_results) return -EINVAL;
-    memset(out_results, 0, sizeof(*out_results));
+    out_results->files_skipped_dataless = pre_skipped_dataless;
 
-    if (!root_or_file || !pattern || pattern[0] == '\0') {
-        return -EINVAL;
-    }
-
-    uint64_t t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-
-    if (max_matches == 0) {
+    if (files->count == 0) {
         uint64_t t_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         out_results->elapsed_ms = (double)(t_end - t_start) / 1e6;
         return 0;
     }
 
-    /* Validate regex upfront before scanning filesystem */
     int reg_flags = REG_EXTENDED | (case_sensitive ? 0 : REG_ICASE);
+#ifdef REG_ENHANCED
+    reg_flags |= REG_ENHANCED;
+#endif
     if (use_regex) {
         regex_t test_re;
         if (regcomp(&test_re, pattern, reg_flags) != 0) {
@@ -756,27 +798,9 @@ int velo_content_search(
         regfree(&test_re);
     }
 
-    VeloFileList files = {0};
-    size_t skipped_dataless = 0;
-    int rc = velo_collect_files(root_or_file, &files, &skipped_dataless);
-    if (rc != 0) {
-        velo_file_list_free(&files);
-        return rc;
-    }
-
-    out_results->files_skipped_dataless = skipped_dataless;
-
-    if (files.count == 0) {
-        velo_file_list_free(&files);
-        uint64_t t_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        out_results->elapsed_ms = (double)(t_end - t_start) / 1e6;
-        return 0;
-    }
-
     size_t pat_len = strlen(pattern);
     uint8_t *pat_folded = (uint8_t *)malloc(pat_len);
     if (!pat_folded) {
-        velo_file_list_free(&files);
         return -ENOMEM;
     }
     for (size_t i = 0; i < pat_len; i++) {
@@ -806,8 +830,8 @@ int velo_content_search(
     int psz = getpagesize();
     size_t page_size = (psz > 0) ? (size_t)psz : 16384u;
 
-    size_t n_workers = (files.count < 8u) ? files.count : 8u;
-    if (files.count == 1u) n_workers = 1u;
+    size_t n_workers = (files->count < 8u) ? files->count : 8u;
+    if (files->count == 1u) n_workers = 1u;
 
     VeloMatchVec *worker_vecs = (VeloMatchVec *)calloc(n_workers, sizeof(VeloMatchVec));
     size_t *worker_scanned = (size_t *)calloc(n_workers, sizeof(size_t));
@@ -819,14 +843,13 @@ int velo_content_search(
         free(worker_dataless);
         free(worker_binary);
         free(pat_folded);
-        velo_file_list_free(&files);
         return -ENOMEM;
     }
 
     atomic_size_t shared_match_count = 0;
     atomic_size_t *match_counter_ptr = &shared_match_count;
-    const VeloFileItem *items_ptr = files.items;
-    size_t total_files = files.count;
+    const VeloFileItem *items_ptr = files->items;
+    size_t total_files = files->count;
     const size_t *shift_ptr = shift_table;
 
     dispatch_apply(n_workers, DISPATCH_APPLY_AUTO, ^(size_t w) {
@@ -841,7 +864,8 @@ int velo_content_search(
         }
 
         for (size_t idx = w; idx < total_files; idx += n_workers) {
-            if (atomic_load_explicit(match_counter_ptr, memory_order_relaxed) >= max_matches) {
+            if ((cancel_flag && *cancel_flag != 0) ||
+                atomic_load_explicit(match_counter_ptr, memory_order_relaxed) >= max_matches) {
                 break;
             }
             velo_search_single_file(
@@ -853,7 +877,9 @@ int velo_content_search(
                 case_sensitive,
                 re_ready ? &local_re : NULL,
                 page_size,
+                stop_after_first_match_per_file,
                 max_matches,
+                cancel_flag,
                 match_counter_ptr,
                 &worker_vecs[w],
                 &worker_scanned[w],
@@ -887,7 +913,6 @@ int velo_content_search(
             free(worker_dataless);
             free(worker_binary);
             free(pat_folded);
-            velo_file_list_free(&files);
             return -ENOMEM;
         }
 
@@ -905,7 +930,6 @@ int velo_content_search(
             worker_vecs[w].items = NULL;
             worker_vecs[w].count = 0;
         }
-        /* Free any remaining items in subsequent workers */
         for (size_t w = 0; w < n_workers; w++) {
             if (worker_vecs[w].items != NULL) {
                 velo_match_vec_free_items(&worker_vecs[w]);
@@ -923,11 +947,148 @@ int velo_content_search(
     free(worker_dataless);
     free(worker_binary);
     free(pat_folded);
-    velo_file_list_free(&files);
 
     uint64_t t_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     out_results->elapsed_ms = (double)(t_end - t_start) / 1e6;
     return 0;
+}
+
+int velo_content_search_files(
+    const char *const *file_paths,
+    size_t file_count,
+    const char *pattern,
+    bool use_regex,
+    bool case_sensitive,
+    bool stop_after_first_match_per_file,
+    size_t max_matches,
+    const volatile int *cancel_flag,
+    VeloContentResults *out_results
+) {
+    if (!out_results) return -EINVAL;
+    memset(out_results, 0, sizeof(*out_results));
+    if (!pattern || pattern[0] == '\0') return -EINVAL;
+
+    uint64_t t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (max_matches == 0 || !file_paths || file_count == 0) {
+        uint64_t t_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        out_results->elapsed_ms = (double)(t_end - t_start) / 1e6;
+        return 0;
+    }
+
+    VeloFileList files = {0};
+    files.items = (VeloFileItem *)calloc(file_count, sizeof(VeloFileItem));
+    if (!files.items) return -ENOMEM;
+    files.cap = file_count;
+    for (size_t i = 0; i < file_count; i++) {
+        if (!file_paths[i] || file_paths[i][0] == '\0') continue;
+        char *dup = strdup(file_paths[i]);
+        if (!dup) {
+            velo_file_list_free(&files);
+            return -ENOMEM;
+        }
+        files.items[files.count++] = (VeloFileItem){ .path = dup, .size = 0 };
+    }
+
+    int rc = velo_content_search_filelist_internal(
+        &files,
+        0u,
+        pattern,
+        use_regex,
+        case_sensitive,
+        stop_after_first_match_per_file,
+        max_matches,
+        cancel_flag,
+        t_start,
+        out_results
+    );
+    velo_file_list_free(&files);
+    return rc;
+}
+
+bool velo_file_is_text_probe(const char *path) {
+    if (!path || path[0] == '\0') return false;
+    struct stat st;
+    if (lstat(path, &st) != 0) return false;
+    if ((st.st_flags & SF_DATALESS) != 0) return false;
+    if (!S_ISREG(st.st_mode)) return false;
+    if (st.st_size == 0) return true;
+
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    uint8_t buf[VELO_CONTENT_BINARY_PROBE];
+    ssize_t n = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (n <= 0) return n == 0;
+    if (velo_buffer_has_nul_neon(buf, (size_t)n)) return false;
+
+    /* Count non-printable control characters (excluding tab, LF, CR, FF, ESC) */
+    size_t ctrl = 0;
+    for (ssize_t i = 0; i < n; i++) {
+        uint8_t b = buf[i];
+        if (b < 0x20u && b != '\t' && b != '\n' && b != '\r' && b != '\f' && b != 0x1Bu) {
+            ctrl++;
+        }
+    }
+    return (ctrl * 20u) <= (size_t)n; /* <= 5% control chars */
+}
+
+int velo_content_search(
+    const char *root_or_file,
+    const char *pattern,
+    bool use_regex,
+    bool case_sensitive,
+    size_t max_matches,
+    VeloContentResults *out_results
+) {
+    if (!out_results) return -EINVAL;
+    memset(out_results, 0, sizeof(*out_results));
+
+    if (!root_or_file || !pattern || pattern[0] == '\0') {
+        return -EINVAL;
+    }
+
+    uint64_t t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+    if (max_matches == 0) {
+        uint64_t t_end = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        out_results->elapsed_ms = (double)(t_end - t_start) / 1e6;
+        return 0;
+    }
+
+    int reg_flags = REG_EXTENDED | (case_sensitive ? 0 : REG_ICASE);
+#ifdef REG_ENHANCED
+    reg_flags |= REG_ENHANCED;
+#endif
+    if (use_regex) {
+        regex_t test_re;
+        if (regcomp(&test_re, pattern, reg_flags) != 0) {
+            return -EINVAL;
+        }
+        regfree(&test_re);
+    }
+
+    VeloFileList files = {0};
+    size_t skipped_dataless = 0;
+    int rc = velo_collect_files(root_or_file, &files, &skipped_dataless);
+    if (rc != 0) {
+        velo_file_list_free(&files);
+        return rc;
+    }
+
+    rc = velo_content_search_filelist_internal(
+        &files,
+        skipped_dataless,
+        pattern,
+        use_regex,
+        case_sensitive,
+        false,
+        max_matches,
+        NULL,
+        t_start,
+        out_results
+    );
+    velo_file_list_free(&files);
+    return rc;
 }
 
 void velo_content_results_free(VeloContentResults *results) {

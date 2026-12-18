@@ -29,6 +29,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         wc.showWindow(nil)
         wc.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+
+        // Pre-warm recursive home index from LZ4 .velocache (<40ms) + silent background refresh
+        VeloSubtreeIndexCache.shared.prewarmHomeIndex()
     }
 
     public func application(_ application: NSApplication, open urls: [URL]) {

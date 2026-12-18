@@ -19,6 +19,7 @@ public final class OmnibarToolbarView: NSView, NSTextFieldDelegate {
     private let breadcrumbStack = NSStackView()
     private let breadcrumbScroll = NSScrollView()
     private let editField = NSTextField()
+    private let searchSpinner = NSProgressIndicator()
     private let omnibarBox = NSView()
     private let filterChipButton = NSButton(title: "", target: nil, action: nil)
     private let layoutSegment = NSSegmentedControl(
@@ -80,11 +81,19 @@ public final class OmnibarToolbarView: NSView, NSTextFieldDelegate {
         editField.isBordered = false
         editField.drawsBackground = false
         editField.focusRingType = .none
+        editField.usesSingleLineMode = true
+        editField.lineBreakMode = .byTruncatingHead
         editField.font = VeloThemePalette.monoFont
-        editField.placeholderString = "Path, /fuzzy filter, or @content grep"
+        editField.placeholderString = "Fuzzy, /regex/i, or pipe: type:text | size:>1MB | contains:\"foo\""
         editField.delegate = self
         editField.isHidden = true
         editField.translatesAutoresizingMaskIntoConstraints = false
+
+        searchSpinner.style = .spinning
+        searchSpinner.controlSize = .small
+        searchSpinner.isDisplayedWhenStopped = false
+        searchSpinner.isHidden = true
+        searchSpinner.translatesAutoresizingMaskIntoConstraints = false
 
         let clickGesture = NSClickGestureRecognizer(target: self, action: #selector(omnibarBackgroundClicked(_:)))
         clickGesture.delaysPrimaryMouseButtonEvents = false
@@ -92,6 +101,7 @@ public final class OmnibarToolbarView: NSView, NSTextFieldDelegate {
 
         omnibarBox.addSubview(breadcrumbScroll)
         omnibarBox.addSubview(editField)
+        omnibarBox.addSubview(searchSpinner)
 
         filterChipButton.bezelStyle = .inline
         filterChipButton.font = VeloThemePalette.monoSmall
@@ -121,6 +131,7 @@ public final class OmnibarToolbarView: NSView, NSTextFieldDelegate {
         rootStack.alignment = .centerY
         rootStack.spacing = 6
         rootStack.translatesAutoresizingMaskIntoConstraints = false
+        rootStack.veloAllowSplitResize()
         addSubview(rootStack)
 
         NSLayoutConstraint.activate([
@@ -131,11 +142,11 @@ public final class OmnibarToolbarView: NSView, NSTextFieldDelegate {
             rootStack.bottomAnchor.constraint(equalTo: bottomAnchor),
 
             omnibarBox.heightAnchor.constraint(equalToConstant: 24),
-            omnibarBox.widthAnchor.constraint(greaterThanOrEqualToConstant: 280),
+            omnibarBox.widthAnchor.constraint(greaterThanOrEqualToConstant: 180),
 
             breadcrumbScroll.topAnchor.constraint(equalTo: omnibarBox.topAnchor),
             breadcrumbScroll.leadingAnchor.constraint(equalTo: omnibarBox.leadingAnchor, constant: 6),
-            breadcrumbScroll.trailingAnchor.constraint(equalTo: omnibarBox.trailingAnchor, constant: -6),
+            breadcrumbScroll.trailingAnchor.constraint(equalTo: omnibarBox.trailingAnchor, constant: -24),
             breadcrumbScroll.bottomAnchor.constraint(equalTo: omnibarBox.bottomAnchor),
 
             breadcrumbStack.topAnchor.constraint(equalTo: docView.topAnchor),
@@ -146,7 +157,12 @@ public final class OmnibarToolbarView: NSView, NSTextFieldDelegate {
 
             editField.centerYAnchor.constraint(equalTo: omnibarBox.centerYAnchor),
             editField.leadingAnchor.constraint(equalTo: omnibarBox.leadingAnchor, constant: 8),
-            editField.trailingAnchor.constraint(equalTo: omnibarBox.trailingAnchor, constant: -8)
+            editField.trailingAnchor.constraint(equalTo: searchSpinner.leadingAnchor, constant: -4),
+
+            searchSpinner.centerYAnchor.constraint(equalTo: omnibarBox.centerYAnchor),
+            searchSpinner.trailingAnchor.constraint(equalTo: omnibarBox.trailingAnchor, constant: -6),
+            searchSpinner.widthAnchor.constraint(equalToConstant: 14),
+            searchSpinner.heightAnchor.constraint(equalToConstant: 14)
         ])
 
         applyTheme(VeloThemeManager.shared.palette)
@@ -191,10 +207,39 @@ public final class OmnibarToolbarView: NSView, NSTextFieldDelegate {
     public func setActiveFilterChip(_ text: String?) {
         if let text, !text.isEmpty {
             filterChipButton.title = "\(text) ✕"
+            filterChipButton.contentTintColor = nil
             filterChipButton.isHidden = false
         } else {
             filterChipButton.isHidden = true
         }
+    }
+
+    public func setSearching(_ active: Bool) {
+        if active {
+            searchSpinner.isHidden = false
+            searchSpinner.startAnimation(nil)
+        } else {
+            searchSpinner.stopAnimation(nil)
+            searchSpinner.isHidden = true
+        }
+    }
+
+    public func setPipeStagePills(_ stages: [VeloPipeStageSummary], errorMessage: String?) {
+        if let err = errorMessage, !err.isEmpty {
+            filterChipButton.title = "⚠ \(err) ✕"
+            filterChipButton.contentTintColor = .systemRed
+            filterChipButton.isHidden = false
+            return
+        }
+        guard !stages.isEmpty else {
+            filterChipButton.isHidden = true
+            return
+        }
+        let compact = stages.prefix(4).map(\.label).joined(separator: " ▸ ")
+        let suffix = stages.count > 4 ? " +\(stages.count - 4)" : ""
+        filterChipButton.title = "\(compact)\(suffix) ✕"
+        filterChipButton.contentTintColor = .controlAccentColor
+        filterChipButton.isHidden = false
     }
 
     public func updateJobsPill(activeCount: Int, mbps: Double) {
@@ -222,6 +267,18 @@ public final class OmnibarToolbarView: NSView, NSTextFieldDelegate {
             editField.selectText(nil)
         } else if let editor = editField.currentEditor() {
             editor.selectedRange = NSRange(location: editField.stringValue.count, length: 0)
+        }
+    }
+
+    public func clearAndExitEditingIfNeeded() {
+        filterChipButton.isHidden = true
+        setSearching(false)
+        if isEditingPath {
+            isEditingPath = false
+            editField.stringValue = currentURL.path
+            editField.isHidden = true
+            breadcrumbScroll.isHidden = false
+            window?.makeFirstResponder(nil)
         }
     }
 
@@ -269,15 +326,33 @@ public final class OmnibarToolbarView: NSView, NSTextFieldDelegate {
 
     // MARK: - NSTextFieldDelegate
 
+    private func looksLikeFilesystemPath(_ val: String) -> Bool {
+        if val == "~" || val.hasPrefix("~/") { return true }
+        guard val.hasPrefix("/") else { return false }
+        // If it contains a pipe `|` or regex syntax `/pattern/flags` (not an existing path), treat as query!
+        if val.contains("|") { return false }
+        if FileManager.default.fileExists(atPath: val) { return true }
+        // Check if parent directory exists (user typing a path like `/Users/saqlain/fast`)
+        if val.count > 1 {
+            let parent = (val as NSString).deletingLastPathComponent
+            if parent.count > 1 && FileManager.default.fileExists(atPath: parent) {
+                return true
+            }
+        }
+        return false
+    }
+
     public func controlTextDidChange(_ obj: Notification) {
         let val = editField.stringValue
-        if val.hasPrefix("/") && val.count > 1 && FileManager.default.fileExists(atPath: val) {
+        if val.isEmpty {
+            onFuzzyQueryChanged?("")
             return
         }
-        if val.hasPrefix("?") || (!val.hasPrefix("/") && !val.hasPrefix("~") && !val.hasPrefix("@")) {
-            let query = val.hasPrefix("?") ? String(val.dropFirst()) : val
-            onFuzzyQueryChanged?(query)
+        if looksLikeFilesystemPath(val) {
+            return
         }
+        let query = val.hasPrefix("?") ? String(val.dropFirst()) : val
+        onFuzzyQueryChanged?(query)
     }
 
     public func controlTextDidEndEditing(_ obj: Notification) {
@@ -308,7 +383,8 @@ public final class OmnibarToolbarView: NSView, NSTextFieldDelegate {
             onClearFilter?()
             return
         }
-        if trimmed.hasPrefix("@") {
+        // Only treat `@pattern` as standalone bottom grep panel when there are no pipe stages
+        if trimmed.hasPrefix("@") && !trimmed.contains("|") {
             let pattern = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
             endEditing()
             if !pattern.isEmpty {
@@ -316,7 +392,7 @@ public final class OmnibarToolbarView: NSView, NSTextFieldDelegate {
             }
             return
         }
-        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") {
+        if (trimmed.hasPrefix("/") || trimmed.hasPrefix("~")) && !trimmed.contains("|") {
             let expanded = (trimmed as NSString).expandingTildeInPath
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir) {
@@ -325,15 +401,9 @@ public final class OmnibarToolbarView: NSView, NSTextFieldDelegate {
                 onNavigateToURL?(isDir.boolValue ? url : url.deletingLastPathComponent())
                 return
             }
-            // Treat "/foo" as instant fuzzy filter if it's not an existing path!
-            if trimmed.hasPrefix("/") {
-                let query = String(trimmed.dropFirst())
-                onFuzzyQueryChanged?(query)
-                endEditing()
-                return
-            }
         }
-        onFuzzyQueryChanged?(trimmed)
+        let query = trimmed.hasPrefix("?") ? String(trimmed.dropFirst()) : trimmed
+        onFuzzyQueryChanged?(query)
         endEditing()
     }
 

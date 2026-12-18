@@ -42,11 +42,14 @@ private final class RightInspectorPreviewController: NSViewController {
         modeSegment.target = self
         modeSegment.action = #selector(modeChanged)
 
-        let topBar = NSStackView(views: [NSView(), modeSegment, NSView()])
-        topBar.orientation = .horizontal
-        topBar.alignment = .centerY
-        topBar.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
+        let topBar = NSView()
         topBar.translatesAutoresizingMaskIntoConstraints = false
+        modeSegment.translatesAutoresizingMaskIntoConstraints = false
+        topBar.addSubview(modeSegment)
+        NSLayoutConstraint.activate([
+            modeSegment.centerXAnchor.constraint(equalTo: topBar.centerXAnchor),
+            modeSegment.centerYAnchor.constraint(equalTo: topBar.centerYAnchor)
+        ])
 
         let div = NSBox()
         div.boxType = .separator
@@ -55,11 +58,11 @@ private final class RightInspectorPreviewController: NSViewController {
         splitVC.splitView.isVertical = false
         splitVC.splitView.dividerStyle = .thin
         previewItem = NSSplitViewItem(viewController: previewVC)
-        previewItem.minimumThickness = 180
+        previewItem.minimumThickness = 120
         previewItem.holdingPriority = .defaultLow
         previewItem.canCollapse = true
         inspectorItem = NSSplitViewItem(viewController: inspectorVC)
-        inspectorItem.minimumThickness = 200
+        inspectorItem.minimumThickness = 120
         inspectorItem.holdingPriority = .defaultLow
         inspectorItem.canCollapse = true
         splitVC.addSplitViewItem(previewItem)
@@ -94,24 +97,30 @@ private final class RightInspectorPreviewController: NSViewController {
 
     override func viewDidAppear() {
         super.viewDidAppear()
-        scheduleInitialSplitPosition()
+        if !hasAppliedInitialSplit {
+            scheduleInitialSplitPosition()
+        }
     }
 
     override func viewDidLayout() {
         super.viewDidLayout()
-        if !hasAppliedInitialSplit && splitVC.splitView.bounds.height > 400 {
+        if !hasAppliedInitialSplit && splitVC.splitView.bounds.height > 300 {
             scheduleInitialSplitPosition()
         }
     }
 
     private func scheduleInitialSplitPosition() {
+        let hNow = splitVC.splitView.bounds.height
+        if hNow > 300 {
+            hasAppliedInitialSplit = true
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let h = self.splitVC.splitView.bounds.height
-            guard h > 400, self.modeSegment.selectedSegment == 2 else { return }
+            guard h > 300, self.modeSegment.selectedSegment == 2 else { return }
+            self.hasAppliedInitialSplit = true
             let pos = floor(h * 0.54)
             self.splitVC.splitView.setPosition(pos, ofDividerAt: 0)
-            self.hasAppliedInitialSplit = true
         }
     }
 
@@ -121,9 +130,9 @@ private final class RightInspectorPreviewController: NSViewController {
         showMode(next)
     }
 
-    func updateSelection(url: URL?, arenaHandle: VeloArenaHandle?, nodeID: UInt32) {
+    func updateSelection(url: URL?, arenaHandle: VeloArenaHandle?, nodeID: UInt32, highlightLine: UInt64? = nil) {
         if let url {
-            previewVC.preview(url: url, arenaHandle: arenaHandle, nodeID: nodeID)
+            previewVC.preview(url: url, arenaHandle: arenaHandle, nodeID: nodeID, highlightLine: highlightLine)
             inspectorVC.inspect(url: url, arenaHandle: arenaHandle, nodeID: nodeID)
         } else {
             previewVC.clear()
@@ -232,19 +241,19 @@ public final class VeloWindowController: NSWindowController, NSToolbarDelegate {
         splitVC.splitView.dividerStyle = .thin
 
         sidebarSplitItem = NSSplitViewItem(sidebarWithViewController: sidebarVC)
-        sidebarSplitItem.minimumThickness = 165
-        sidebarSplitItem.maximumThickness = 240
-        sidebarSplitItem.holdingPriority = .defaultHigh
+        sidebarSplitItem.minimumThickness = 140
+        sidebarSplitItem.maximumThickness = 420
+        sidebarSplitItem.holdingPriority = NSLayoutConstraint.Priority(251)
         sidebarSplitItem.canCollapse = true
 
         centerSplitItem = NSSplitViewItem(viewController: workspaceVC)
-        centerSplitItem.minimumThickness = 460
+        centerSplitItem.minimumThickness = 240
         centerSplitItem.holdingPriority = .defaultLow
 
         rightSplitItem = NSSplitViewItem(viewController: rightPanelVC)
-        rightSplitItem.minimumThickness = 360
-        rightSplitItem.maximumThickness = 600
-        rightSplitItem.holdingPriority = .defaultHigh
+        rightSplitItem.minimumThickness = 240
+        rightSplitItem.maximumThickness = 960
+        rightSplitItem.holdingPriority = NSLayoutConstraint.Priority(251)
         rightSplitItem.canCollapse = true
 
         splitVC.addSplitViewItem(sidebarSplitItem)
@@ -283,7 +292,6 @@ public final class VeloWindowController: NSWindowController, NSToolbarDelegate {
             self?.workspaceVC.activePane?.navigate(to: url)
         }
         omnibarView.onFuzzyQueryChanged = { [weak self] query in
-            self?.omnibarView.setActiveFilterChip(query.isEmpty ? nil : "fuzzy: \(query)")
             self?.workspaceVC.activePane?.applyFuzzyFilter(query: query, globalScope: false)
         }
         omnibarView.onContentSearchRequested = { [weak self] pattern in
@@ -322,9 +330,25 @@ public final class VeloWindowController: NSWindowController, NSToolbarDelegate {
         workspaceVC.onSelectionChanged = { [weak self] selected, arenaHandle in
             guard let self else { return }
             if let first = selected.first {
-                self.rightPanelVC.updateSelection(url: first.url, arenaHandle: arenaHandle, nodeID: first.nodeID)
+                self.rightPanelVC.updateSelection(
+                    url: first.url,
+                    arenaHandle: arenaHandle,
+                    nodeID: first.nodeID,
+                    highlightLine: first.contentMatchLine
+                )
             } else {
                 self.rightPanelVC.updateSelection(url: nil, arenaHandle: nil, nodeID: VELO_NODE_INVALID)
+            }
+        }
+        workspaceVC.onSearchStateChanged = { [weak self] stages, err, _ in
+            self?.omnibarView.setPipeStagePills(stages, errorMessage: err)
+        }
+        workspaceVC.onSearchBannerUpdated = { [weak self] state in
+            guard let self else { return }
+            self.omnibarView.setSearching(state.isActive && (state.isSearching || state.isCrawling))
+            if !state.isActive {
+                self.omnibarView.clearAndExitEditingIfNeeded()
+                self.keymapEngine.setMode(.normal)
             }
         }
         workspaceVC.onRequestCommand = { [weak self] cmdID, items in
@@ -464,7 +488,11 @@ public final class VeloWindowController: NSWindowController, NSToolbarDelegate {
         case "nav.home": pane?.navigate(to: FileManager.default.homeDirectoryForCurrentUser)
         case "nav.root": pane?.navigate(to: URL(fileURLWithPath: "/", isDirectory: true))
         case "nav.goToPath": omnibarView.beginEditing()
-        case "nav.refresh": pane?.reloadCurrentDirectory()
+        case "nav.refresh": pane?.invalidateAndRefresh()
+        case "nav.revealParent":
+            if let first = urls.first {
+                pane?.navigate(to: first.deletingLastPathComponent())
+            }
         case "nav.down": pane?.moveSelection(delta: 1, extendSelection: false)
         case "nav.upItem": pane?.moveSelection(delta: -1, extendSelection: false)
         case "nav.selectDown": pane?.moveSelection(delta: 1, extendSelection: true)

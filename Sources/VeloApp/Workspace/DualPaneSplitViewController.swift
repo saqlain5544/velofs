@@ -9,6 +9,8 @@ public final class SinglePaneBrowserViewController: NSViewController {
     public var onDirectoryChanged: ((URL) -> Void)?
     public var onSelectionChanged: (([BrowserFileItem]) -> Void)?
     public var onTelemetryUpdated: ((_ totalItems: Int, _ selectedCount: Int, _ selectedBytes: UInt64, _ indexedCount: UInt32, _ fuzzyMs: Double?) -> Void)?
+    public var onSearchStateChanged: ((_ stages: [VeloPipeStageSummary], _ errorMessage: String?, _ statusText: String?) -> Void)?
+    public var onSearchBannerUpdated: ((VeloSearchBannerState) -> Void)?
     public var onRequestAction: ((String, [BrowserFileItem]) -> Void)?
     public var onOpenFileRequested: ((URL) -> Void)?
 
@@ -33,6 +35,16 @@ public final class SinglePaneBrowserViewController: NSViewController {
     private var density: RowDensity = VeloConfigManager.shared.config.density
 
     private var loadGeneration: UInt64 = 0
+    private var searchGeneration: UInt64 = 0
+    private var evalTicketCounter: UInt64 = 0
+    private var lastAppliedEvalTicket: UInt64 = 0
+    private var activeSearchCancel: VeloCancelFlag?
+    private var activeCrawlCancel: VeloCancelFlag?
+    private var activeSearchArena: VeloArenaHandle?
+    private var isSubtreeCrawling: Bool = false
+    private var subtreeIndexedCount: UInt32 = 0
+    private var forceScopeHereOnly: Bool = false
+    private var searchDebounceTask: Task<Void, Never>?
     private var watcherDebounceTask: Task<Void, Never>?
     private var backgroundCrawlTask: Task<Void, Never>?
 
@@ -130,6 +142,9 @@ public final class SinglePaneBrowserViewController: NSViewController {
         outlineVC.onRequestAction = { [weak self] actionID, items in
             self?.onRequestAction?(actionID, items)
         }
+        outlineVC.onRequestClearSearch = { [weak self] in
+            self?.applyFuzzyFilter(query: "", globalScope: false)
+        }
 
         millerVC.onSelectionChanged = { [weak self] sel in
             self?.handleSelectionUpdate(sel)
@@ -188,9 +203,21 @@ public final class SinglePaneBrowserViewController: NSViewController {
 
         currentDirectory = targetURL
         pathBadgeLabel.stringValue = targetURL.path
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+        activeSearchCancel?.cancel()
+        activeCrawlCancel?.cancel()
+        activeSearchCancel = nil
+        activeCrawlCancel = nil
+        activeSearchArena = nil
+        isSubtreeCrawling = false
+        subtreeIndexedCount = 0
         activeFuzzyQuery = ""
         lastFuzzyMs = nil
         isFuzzyFlatList = false
+        outlineVC.setSearchOverlayState(isActive: false, isSearching: false, query: "", rootName: "")
+        onSearchStateChanged?([], nil, nil)
+        onSearchBannerUpdated?(.inactive)
 
         // Restore per-directory ViewState from SQLite (never .DS_Store)
         if let saved = ViewStateStore.shared.state(for: targetURL.path) {
@@ -375,81 +402,372 @@ public final class SinglePaneBrowserViewController: NSViewController {
         }
     }
 
-    public func applyFuzzyFilter(query: String, globalScope: Bool) {
-        activeFuzzyQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !activeFuzzyQuery.isEmpty else {
+    public func setSearchScopeHereOnly(_ hereOnly: Bool) {
+        guard forceScopeHereOnly != hereOnly else { return }
+        forceScopeHereOnly = hereOnly
+        if !activeFuzzyQuery.isEmpty {
+            applyFuzzyFilter(query: activeFuzzyQuery, globalScope: false, immediate: true)
+        }
+    }
+
+    private func displayRootName(for url: URL) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if url.path == home { return "~" }
+        return url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
+    }
+
+    public func applyFuzzyFilter(query: String, globalScope: Bool, immediate: Bool = false) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        activeFuzzyQuery = trimmed
+        searchGeneration &+= 1
+        let sGen = searchGeneration
+        evalTicketCounter &+= 1
+        lastAppliedEvalTicket = evalTicketCounter
+
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+        activeSearchCancel?.cancel()
+        activeSearchCancel = nil
+
+        guard !trimmed.isEmpty else {
+            activeCrawlCancel?.cancel()
+            activeCrawlCancel = nil
+            activeSearchArena = nil
+            isSubtreeCrawling = false
+            subtreeIndexedCount = 0
             lastFuzzyMs = nil
             isFuzzyFlatList = false
             displayedItems = directoryItems
+            outlineVC.setSearchOverlayState(isActive: false, isSearching: false, query: "", rootName: "")
             renderDisplayedItems()
             emitTelemetry()
+            onSearchStateChanged?([], nil, nil)
+            onSearchBannerUpdated?(.inactive)
             return
         }
 
-        if let arena {
-            let scope: UInt32 = globalScope ? VELO_NODE_INVALID : VELO_NODE_INVALID
-            if let output = try? arena.fuzzySearch(query: activeFuzzyQuery, scopeParentID: scope, maxResults: 500) {
-                lastFuzzyMs = output.elapsedMs
-                isFuzzyFlatList = true
-                var matched: [BrowserFileItem] = []
-                matched.reserveCapacity(output.matches.count)
-                var seenPaths = Set<String>()
-                seenPaths.reserveCapacity(output.matches.count)
-                for m in output.matches {
-                    if let node = arena.getNode(nodeID: m.nodeID),
-                       let path = arena.getPath(nodeID: m.nodeID),
-                       path != currentDirectory.path,
-                       seenPaths.insert(path).inserted {
-                        matched.append(BrowserFileItem(nodeEntry: node, fullPath: path, matchPositions: m.matchPositions))
-                    }
-                }
-                displayedItems = matched
-                renderDisplayedItems()
-                emitTelemetry()
-                return
-            }
+        let rootDisplay = displayRootName(for: currentDirectory)
+        let parsed = VeloPipeQueryEngine.parse(trimmed)
+        let effectiveHereOnly = forceScopeHereOnly || parsed.scopeHereOnly
+        if let err = parsed.syntaxError {
+            outlineVC.setSearchOverlayState(isActive: false, isSearching: false, query: trimmed, rootName: rootDisplay)
+            onSearchStateChanged?(parsed.stageSummaries, err, nil)
+            onSearchBannerUpdated?(VeloSearchBannerState(
+                isActive: true,
+                isSearching: false,
+                isCrawling: false,
+                query: trimmed,
+                rootDisplayName: rootDisplay,
+                matchCount: displayedItems.count,
+                indexedCount: max(subtreeIndexedCount, (activeSearchArena ?? arena)?.nodeCount ?? 0),
+                contentFilesScanned: 0,
+                elapsedMs: nil,
+                scopeHereOnly: effectiveHereOnly,
+                stages: parsed.stageSummaries,
+                errorMessage: err
+            ))
+            return
         }
 
-        // Fallback scalar filter on current directory items
-        let start = CFAbsoluteTimeGetCurrent()
-        var ranked: [(BrowserFileItem, Int32)] = []
-        for item in directoryItems {
-            let (score, pos) = VeloVFS.fuzzyScore(candidate: item.name, pattern: activeFuzzyQuery, caseSensitive: false, isBasename: true)
-            if score > 0 {
-                let copy = BrowserFileItem(
-                    url: item.url,
-                    name: item.name,
-                    nodeID: item.nodeID,
-                    isDirectory: item.isDirectory,
-                    isSymlink: item.isSymlink,
-                    isHidden: item.isHidden,
-                    isDataless: item.isDataless,
-                    isAppBundle: item.isAppBundle,
-                    isExecutable: item.isExecutable,
-                    isClone: item.isClone,
-                    logicalBytes: item.logicalBytes,
-                    physicalBytes: item.physicalBytes,
-                    mtimeSec: item.mtimeSec,
-                    birthtimeSec: item.birthtimeSec,
-                    lastUsedSec: item.lastUsedSec,
-                    mode: item.mode,
-                    uid: item.uid,
-                    gid: item.gid,
-                    gitStatus: item.gitStatus,
-                    finderTags: item.finderTags,
-                    kindDescription: item.kindDescription,
-                    ext: item.ext,
-                    matchPositions: pos
+        // Frame-0 immediate UI response: activate spinner, progress bar, banner & searching overlay right away!
+        let immediateIndexed = max(subtreeIndexedCount, (activeSearchArena ?? arena)?.nodeCount ?? 0)
+        outlineVC.setSearchOverlayState(isActive: true, isSearching: true, query: trimmed, rootName: rootDisplay)
+        onSearchStateChanged?(parsed.stageSummaries, nil, "Searching \(rootDisplay)…")
+        onSearchBannerUpdated?(VeloSearchBannerState(
+            isActive: true,
+            isSearching: true,
+            isCrawling: isSubtreeCrawling,
+            query: trimmed,
+            rootDisplayName: rootDisplay,
+            matchCount: displayedItems.count,
+            indexedCount: immediateIndexed,
+            contentFilesScanned: 0,
+            elapsedMs: lastFuzzyMs,
+            scopeHereOnly: effectiveHereOnly,
+            stages: parsed.stageSummaries,
+            errorMessage: nil
+        ))
+
+        let effectiveHidden = showHidden || parsed.includeHiddenRequested
+        let searchRootPath = currentDirectory.path
+        let hasWarmIndex = (VeloSubtreeIndexCache.shared.lookupCoveringIndex(for: searchRootPath, includeHidden: effectiveHidden)?.isComplete == true)
+        let delayMs: Int = immediate ? 0 : (hasWarmIndex ? 25 : 45)
+
+        if delayMs == 0 {
+            executeSearchPipeline(
+                trimmed: trimmed,
+                parsed: parsed,
+                effectiveHereOnly: effectiveHereOnly,
+                effectiveHidden: effectiveHidden,
+                searchRootPath: searchRootPath,
+                rootDisplay: rootDisplay,
+                searchGen: sGen
+            )
+        } else {
+            searchDebounceTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard let self, !Task.isCancelled, self.searchGeneration == sGen else { return }
+                self.executeSearchPipeline(
+                    trimmed: trimmed,
+                    parsed: parsed,
+                    effectiveHereOnly: effectiveHereOnly,
+                    effectiveHidden: effectiveHidden,
+                    searchRootPath: searchRootPath,
+                    rootDisplay: rootDisplay,
+                    searchGen: sGen
                 )
-                ranked.append((copy, score))
             }
         }
-        ranked.sort { $0.1 > $1.1 }
-        lastFuzzyMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
-        isFuzzyFlatList = true
-        displayedItems = ranked.map(\.0)
-        renderDisplayedItems()
-        emitTelemetry()
+    }
+
+    private func executeSearchPipeline(
+        trimmed: String,
+        parsed: VeloParsedPipePipeline,
+        effectiveHereOnly: Bool,
+        effectiveHidden: Bool,
+        searchRootPath: String,
+        rootDisplay: String,
+        searchGen sGen: UInt64
+    ) {
+        let queryCancel = VeloCancelFlag()
+        activeSearchCancel = queryCancel
+
+        // If user forced `Here` mode via banner toggle and query doesn't already specify `in:here`, prepend it
+        let evalQuery = (forceScopeHereOnly && !parsed.scopeHereOnly) ? "in:here \(trimmed)" : trimmed
+
+        // Phase A: Check if a complete covering full-depth subtree index already exists in LRU cache
+        if !effectiveHereOnly,
+           let cachedSnap = VeloSubtreeIndexCache.shared.lookupCoveringIndex(for: searchRootPath, includeHidden: effectiveHidden),
+           cachedSnap.isComplete {
+            activeSearchArena = cachedSnap.arena
+            isSubtreeCrawling = false
+            subtreeIndexedCount = cachedSnap.nodesIndexed
+            runPipeEvaluation(
+                query: evalQuery,
+                displayQuery: trimmed,
+                arena: cachedSnap.arena,
+                scopeNodeID: cachedSnap.scopeNodeID,
+                searchRootPath: searchRootPath,
+                rootDisplay: rootDisplay,
+                scopeHereOnly: false,
+                isCrawlComplete: true,
+                indexedCount: cachedSnap.nodesIndexed,
+                searchGen: sGen,
+                cancelFlag: queryCancel
+            )
+            return
+        }
+
+        // Phase B (<1ms immediate paint): Evaluate against the current pane's arena right away
+        if let immediateArena = activeSearchArena ?? arena {
+            let scopeID = immediateArena.findByPath(searchRootPath) ?? rootNodeID
+            runPipeEvaluation(
+                query: evalQuery,
+                displayQuery: trimmed,
+                arena: immediateArena,
+                scopeNodeID: scopeID,
+                searchRootPath: searchRootPath,
+                rootDisplay: rootDisplay,
+                scopeHereOnly: effectiveHereOnly,
+                isCrawlComplete: effectiveHereOnly,
+                indexedCount: immediateArena.nodeCount,
+                searchGen: sGen,
+                cancelFlag: queryCancel
+            )
+        }
+
+        // Phase C (Full recursive leaf-node crawl from currentDirectory down to all leaf files!)
+        guard !effectiveHereOnly else { return }
+
+        if isSubtreeCrawling, let liveArena = activeSearchArena {
+            let scopeID = liveArena.findByPath(searchRootPath) ?? VELO_NODE_INVALID
+            runPipeEvaluation(
+                query: evalQuery,
+                displayQuery: trimmed,
+                arena: liveArena,
+                scopeNodeID: scopeID,
+                searchRootPath: searchRootPath,
+                rootDisplay: rootDisplay,
+                scopeHereOnly: false,
+                isCrawlComplete: false,
+                indexedCount: liveArena.nodeCount,
+                searchGen: sGen,
+                cancelFlag: queryCancel
+            )
+            return
+        }
+
+        activeCrawlCancel?.cancel()
+        let crawlCancel = VeloCancelFlag()
+        activeCrawlCancel = crawlCancel
+        isSubtreeCrawling = true
+        onSearchStateChanged?(parsed.stageSummaries, nil, "Indexing \(rootDisplay)…")
+        onSearchBannerUpdated?(VeloSearchBannerState(
+            isActive: true,
+            isSearching: true,
+            isCrawling: true,
+            query: trimmed,
+            rootDisplayName: rootDisplay,
+            matchCount: displayedItems.count,
+            indexedCount: max(subtreeIndexedCount, (activeSearchArena ?? arena)?.nodeCount ?? 0),
+            contentFilesScanned: 0,
+            elapsedMs: lastFuzzyMs,
+            scopeHereOnly: false,
+            stages: parsed.stageSummaries,
+            errorMessage: nil
+        ))
+
+        VeloSubtreeIndexCache.shared.acquireOrStreamCrawl(
+            rootPath: searchRootPath,
+            includeHidden: effectiveHidden,
+            maxDepth: 64,
+            maxNodes: 1_500_000,
+            cancelFlag: crawlCancel
+        ) { [weak self] snap in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard self.currentDirectory.path == searchRootPath, !self.activeFuzzyQuery.isEmpty else {
+                    crawlCancel.cancel()
+                    return
+                }
+                self.activeSearchArena = snap.arena
+                self.subtreeIndexedCount = snap.nodesIndexed
+                self.isSubtreeCrawling = !snap.isComplete
+
+                let latestQuery = self.activeFuzzyQuery
+                let latestParsed = VeloPipeQueryEngine.parse(latestQuery)
+                let latestHere = self.forceScopeHereOnly || latestParsed.scopeHereOnly
+                let latestEvalQuery = (self.forceScopeHereOnly && !latestParsed.scopeHereOnly) ? "in:here \(latestQuery)" : latestQuery
+                let latestGen = self.searchGeneration
+                let latestCancel = self.activeSearchCancel ?? VeloCancelFlag()
+                self.runPipeEvaluation(
+                    query: latestEvalQuery,
+                    displayQuery: latestQuery,
+                    arena: snap.arena,
+                    scopeNodeID: snap.scopeNodeID,
+                    searchRootPath: searchRootPath,
+                    rootDisplay: rootDisplay,
+                    scopeHereOnly: latestHere,
+                    isCrawlComplete: snap.isComplete,
+                    indexedCount: snap.nodesIndexed,
+                    searchGen: latestGen,
+                    cancelFlag: latestCancel
+                )
+            }
+        }
+    }
+
+    private func runPipeEvaluation(
+        query: String,
+        displayQuery: String,
+        arena evalArena: VeloArenaHandle,
+        scopeNodeID: UInt32,
+        searchRootPath: String,
+        rootDisplay: String,
+        scopeHereOnly: Bool,
+        isCrawlComplete: Bool,
+        indexedCount: UInt32,
+        searchGen: UInt64,
+        cancelFlag: VeloCancelFlag
+    ) {
+        let evalTicket = evalTicketCounter + 1
+        evalTicketCounter = evalTicket
+
+        VeloBackgroundQueues.vfsIO.async { [weak self] in
+            let output = VeloPipeQueryEngine.execute(
+                rawQuery: query,
+                arena: evalArena,
+                scopeParentID: scopeNodeID,
+                excludeRootPath: searchRootPath,
+                cancelFlag: cancelFlag
+            )
+            guard !output.cancelled else { return }
+
+            let items = output.results.map { matched in
+                BrowserFileItem(
+                    nodeEntry: matched.node,
+                    fullPath: matched.fullPath,
+                    matchPositions: matched.matchPositions,
+                    relativeTo: searchRootPath,
+                    contentMatchLine: matched.contentMatchLine,
+                    contentMatchPreview: matched.contentMatchPreview
+                )
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self, self.searchGeneration == searchGen else { return }
+                // Never allow an older concurrent Phase B snapshot to overwrite a newer Phase C completion!
+                if evalTicket < self.lastAppliedEvalTicket { return }
+                self.lastAppliedEvalTicket = evalTicket
+                let effectiveDone = isCrawlComplete || !self.isSubtreeCrawling
+                if let err = output.errorMessage {
+                    self.outlineVC.setSearchOverlayState(isActive: false, isSearching: false, query: displayQuery, rootName: rootDisplay)
+                    self.onSearchStateChanged?(output.pipeline.stageSummaries, err, nil)
+                    self.onSearchBannerUpdated?(VeloSearchBannerState(
+                        isActive: true,
+                        isSearching: false,
+                        isCrawling: false,
+                        query: displayQuery,
+                        rootDisplayName: rootDisplay,
+                        matchCount: self.displayedItems.count,
+                        indexedCount: indexedCount,
+                        contentFilesScanned: output.contentFilesScanned,
+                        elapsedMs: output.elapsedMs,
+                        scopeHereOnly: scopeHereOnly,
+                        stages: output.pipeline.stageSummaries,
+                        errorMessage: err
+                    ))
+                    return
+                }
+                self.lastFuzzyMs = output.elapsedMs
+                self.isFuzzyFlatList = true
+                self.displayedItems = items
+                self.outlineVC.setSearchOverlayState(
+                    isActive: true,
+                    isSearching: !effectiveDone,
+                    query: displayQuery,
+                    rootName: rootDisplay
+                )
+                self.renderDisplayedItems()
+                self.emitTelemetry()
+
+                let status: String
+                if !effectiveDone {
+                    status = String(format: "Indexing… %u nodes · %d hits (%.1f ms)", indexedCount, items.count, output.elapsedMs)
+                } else if output.contentFilesScanned > 0 {
+                    status = String(
+                        format: "%u nodes · %d files scanned · %d hits (%.1f ms)",
+                        indexedCount,
+                        output.contentFilesScanned,
+                        items.count,
+                        output.elapsedMs
+                    )
+                } else {
+                    status = String(format: "%u nodes · %d hits (%.1f ms)", indexedCount, items.count, output.elapsedMs)
+                }
+                self.onSearchStateChanged?(output.pipeline.stageSummaries, nil, status)
+                self.onSearchBannerUpdated?(VeloSearchBannerState(
+                    isActive: true,
+                    isSearching: !effectiveDone,
+                    isCrawling: !effectiveDone,
+                    query: displayQuery,
+                    rootDisplayName: rootDisplay,
+                    matchCount: items.count,
+                    indexedCount: indexedCount,
+                    contentFilesScanned: output.contentFilesScanned,
+                    elapsedMs: output.elapsedMs,
+                    scopeHereOnly: scopeHereOnly,
+                    stages: output.pipeline.stageSummaries,
+                    errorMessage: nil
+                ))
+            }
+        }
+    }
+
+    public func invalidateAndRefresh() {
+        VeloSubtreeIndexCache.shared.invalidate(covering: currentDirectory.path)
+        activeSearchArena = nil
+        reloadCurrentDirectory()
     }
 
     public func selectedItems() -> [BrowserFileItem] {
@@ -612,7 +930,7 @@ public final class SinglePaneBrowserViewController: NSViewController {
     private func emitTelemetry(selection: [BrowserFileItem]? = nil) {
         let sel = selection ?? selectedItems()
         let bytes = sel.reduce(UInt64(0)) { $0 &+ $1.logicalBytes }
-        let idxCount = arena?.nodeCount ?? UInt32(directoryItems.count)
+        let idxCount = max(subtreeIndexedCount, (activeSearchArena ?? arena)?.nodeCount ?? UInt32(directoryItems.count))
         onTelemetryUpdated?(displayedItems.count, sel.count, bytes, idxCount, lastFuzzyMs)
     }
 }
@@ -653,9 +971,11 @@ public final class DualPaneSplitViewController: NSSplitViewController {
         splitView.dividerStyle = .thin
 
         let leftItem = NSSplitViewItem(viewController: leftPane)
-        leftItem.minimumThickness = 240
+        leftItem.minimumThickness = 180
+        leftItem.holdingPriority = .defaultLow
         let rightItem = NSSplitViewItem(viewController: rightPane)
-        rightItem.minimumThickness = 240
+        rightItem.minimumThickness = 180
+        rightItem.holdingPriority = .defaultLow
 
         addSplitViewItem(leftItem)
         addSplitViewItem(rightItem)

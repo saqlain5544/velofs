@@ -83,10 +83,14 @@ final class DocumentMedia3DPreviewView: NSView {
     // Rich Markup (Markdown / Org / LaTeX / HTML)
     private let markupContainer = NSView()
     private let markupModeSeg = NSSegmentedControl(labels: ["Rendered", "Split", "Raw"], trackingMode: .selectOne, target: nil, action: nil)
+    private let markupTOCPopup = NSPopUpButton(frame: .zero, pullsDown: true)
+    private let markupFindField = NSSearchField()
+    private let markupCopyBtn = NSButton(title: "Copy", target: nil, action: nil)
     private let markupRenderedScroll = NSScrollView()
     private let markupRenderedText = NSTextView()
     private let markupRawScroll = NSScrollView()
     private let markupRawText = NSTextView()
+    private var markupHeadings: [VeloMarkdownHeading] = []
 
     // AVFoundation Media
     private let mediaContainer = NSView()
@@ -122,6 +126,7 @@ final class DocumentMedia3DPreviewView: NSView {
         contentStack.alignment = .leading
         contentStack.spacing = 0
         contentStack.translatesAutoresizingMaskIntoConstraints = false
+        contentStack.veloAllowSplitResize()
         addSubview(contentStack)
 
         NSLayoutConstraint.activate([
@@ -159,7 +164,10 @@ final class DocumentMedia3DPreviewView: NSView {
         bar.orientation = .horizontal
         bar.spacing = 6
         bar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
-        pdfFindField.widthAnchor.constraint(equalToConstant: 180).isActive = true
+        bar.veloAllowSplitResize()
+        let pdfFindW = pdfFindField.widthAnchor.constraint(equalToConstant: 140)
+        pdfFindW.priority = .defaultHigh
+        pdfFindW.isActive = true
 
         pdfView.autoScales = true
         pdfView.displayMode = .singlePageContinuous
@@ -171,6 +179,7 @@ final class DocumentMedia3DPreviewView: NSView {
         let body = NSStackView(views: [pdfThumbView, pdfView])
         body.orientation = .horizontal
         body.spacing = 0
+        body.veloAllowSplitResize()
         let wConst = pdfThumbView.widthAnchor.constraint(equalToConstant: 120)
         wConst.isActive = true
         pdfThumbWidthConstraint = wConst
@@ -179,6 +188,7 @@ final class DocumentMedia3DPreviewView: NSView {
         stack.orientation = .vertical
         stack.spacing = 0
         stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.veloAllowSplitResize()
         pdfContainer.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.topAnchor.constraint(equalTo: pdfContainer.topAnchor),
@@ -194,10 +204,32 @@ final class DocumentMedia3DPreviewView: NSView {
         markupModeSeg.target = self
         markupModeSeg.action = #selector(markupModeChanged)
 
-        let bar = NSStackView(views: [markupModeSeg, NSView()])
+        markupTOCPopup.controlSize = .small
+        markupTOCPopup.font = .systemFont(ofSize: 11)
+        markupTOCPopup.target = self
+        markupTOCPopup.action = #selector(markupTOCSelected)
+        markupTOCPopup.isHidden = true
+
+        markupFindField.controlSize = .small
+        markupFindField.placeholderString = "Find..."
+        markupFindField.target = self
+        markupFindField.action = #selector(markupFindAction)
+        markupFindField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let mkFindW = markupFindField.widthAnchor.constraint(equalToConstant: 110)
+        mkFindW.priority = .defaultHigh
+        mkFindW.isActive = true
+
+        markupCopyBtn.bezelStyle = .rounded
+        markupCopyBtn.controlSize = .small
+        markupCopyBtn.target = self
+        markupCopyBtn.action = #selector(markupCopyPressed)
+
+        let bar = NSStackView(views: [markupModeSeg, markupTOCPopup, NSView(), markupFindField, markupCopyBtn])
         bar.orientation = .horizontal
         bar.alignment = .centerY
-        bar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        bar.spacing = 6
+        bar.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
+        bar.veloAllowSplitResize()
 
         markupRenderedText.isEditable = false
         markupRenderedText.isSelectable = true
@@ -233,12 +265,14 @@ final class DocumentMedia3DPreviewView: NSView {
         split.orientation = .horizontal
         split.distribution = .fillEqually
         split.spacing = 1
+        split.veloAllowSplitResize()
 
         let root = NSStackView(views: [bar, split])
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 0
         root.translatesAutoresizingMaskIntoConstraints = false
+        root.veloAllowSplitResize()
         markupContainer.addSubview(root)
         NSLayoutConstraint.activate([
             root.topAnchor.constraint(equalTo: markupContainer.topAnchor),
@@ -275,11 +309,13 @@ final class DocumentMedia3DPreviewView: NSView {
         controlsBar.orientation = .horizontal
         controlsBar.spacing = 8
         controlsBar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        controlsBar.veloAllowSplitResize()
 
         let root = NSStackView(views: [playerView, waveformView, controlsBar])
         root.orientation = .vertical
         root.spacing = 0
         root.translatesAutoresizingMaskIntoConstraints = false
+        root.veloAllowSplitResize()
         mediaContainer.addSubview(root)
         NSLayoutConstraint.activate([
             root.topAnchor.constraint(equalTo: mediaContainer.topAnchor),
@@ -308,11 +344,13 @@ final class DocumentMedia3DPreviewView: NSView {
         bar.orientation = .horizontal
         bar.spacing = 10
         bar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        bar.veloAllowSplitResize()
 
         let root = NSStackView(views: [bar, sceneView])
         root.orientation = .vertical
         root.spacing = 0
         root.translatesAutoresizingMaskIntoConstraints = false
+        root.veloAllowSplitResize()
         sceneContainer.addSubview(root)
         NSLayoutConstraint.activate([
             root.topAnchor.constraint(equalTo: sceneContainer.topAnchor),
@@ -362,6 +400,9 @@ final class DocumentMedia3DPreviewView: NSView {
 
         let raw = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
         markupRawText.string = raw
+        markupHeadings = []
+        markupTOCPopup.removeAllItems()
+        markupTOCPopup.isHidden = true
 
         let ext = url.pathExtension.lowercased()
         if ext == "html" || ext == "htm" {
@@ -376,7 +417,25 @@ final class DocumentMedia3DPreviewView: NSView {
                 return
             }
         }
-        markupRenderedText.textStorage?.setAttributedString(Self.renderMarkupAttributedString(raw, ext: ext))
+        if ext == "md" || ext == "markdown" || ext == "mdx" || ext == "mdown" || ext == "mkd" || ext == "rmd" {
+            let rendered = VeloMarkdownRenderer.render(
+                markdown: raw,
+                baseURL: url.deletingLastPathComponent(),
+                maxImageWidth: 380
+            )
+            markupRenderedText.textStorage?.setAttributedString(rendered.attributedString)
+            markupHeadings = rendered.headings
+            if !rendered.headings.isEmpty {
+                markupTOCPopup.addItem(withTitle: "Outline (\(rendered.headings.count))")
+                for h in rendered.headings {
+                    let indent = String(repeating: "  ", count: max(0, h.level - 1))
+                    markupTOCPopup.addItem(withTitle: "\(indent)\(h.title)")
+                }
+                markupTOCPopup.isHidden = false
+            }
+            return
+        }
+        markupRenderedText.textStorage?.setAttributedString(Self.renderMarkupAttributedString(raw, ext: ext, baseURL: url.deletingLastPathComponent()))
     }
 
     func loadMedia(url: URL) {
@@ -532,102 +591,9 @@ final class DocumentMedia3DPreviewView: NSView {
         return (peaks, rms, wf.peak_dbfs)
     }
 
-    static func renderMarkupAttributedString(_ raw: String, ext: String) -> NSAttributedString {
-        if ext == "md" || ext == "markdown" {
-            let result = NSMutableAttributedString()
-            let lines = raw.components(separatedBy: .newlines)
-            var inCodeBlock = false
-            let bodyFont = NSFont.systemFont(ofSize: 12.5)
-            let codeFont = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
-            let codeBg = NSColor(calibratedWhite: 0.14, alpha: 1.0)
-
-            for (idx, line) in lines.enumerated() {
-                let trimmed = line.trimmingCharacters(in: .whitespaces)
-                if trimmed.hasPrefix("```") {
-                    inCodeBlock.toggle()
-                    continue
-                }
-
-                let para = NSMutableParagraphStyle()
-                para.lineSpacing = 3
-                para.paragraphSpacing = 4
-
-                if inCodeBlock {
-                    para.paragraphSpacing = 1
-                    result.append(NSAttributedString(string: line + "\n", attributes: [
-                        .font: codeFont,
-                        .foregroundColor: NSColor.systemTeal,
-                        .backgroundColor: codeBg,
-                        .paragraphStyle: para
-                    ]))
-                } else if trimmed.hasPrefix("# ") {
-                    para.paragraphSpacingBefore = idx > 0 ? 8 : 0
-                    para.paragraphSpacing = 6
-                    result.append(NSAttributedString(string: String(trimmed.dropFirst(2)) + "\n", attributes: [
-                        .font: NSFont.systemFont(ofSize: 17, weight: .bold),
-                        .foregroundColor: NSColor.labelColor,
-                        .paragraphStyle: para
-                    ]))
-                } else if trimmed.hasPrefix("## ") {
-                    para.paragraphSpacingBefore = 8
-                    para.paragraphSpacing = 4
-                    result.append(NSAttributedString(string: String(trimmed.dropFirst(3)) + "\n", attributes: [
-                        .font: NSFont.systemFont(ofSize: 14.5, weight: .semibold),
-                        .foregroundColor: NSColor.labelColor,
-                        .paragraphStyle: para
-                    ]))
-                } else if trimmed.hasPrefix("### ") {
-                    para.paragraphSpacingBefore = 6
-                    para.paragraphSpacing = 3
-                    result.append(NSAttributedString(string: String(trimmed.dropFirst(4)) + "\n", attributes: [
-                        .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-                        .foregroundColor: NSColor.secondaryLabelColor,
-                        .paragraphStyle: para
-                    ]))
-                } else if trimmed.hasPrefix("|") {
-                    // Markdown table row
-                    if trimmed.replacingOccurrences(of: "|", with: "").replacingOccurrences(of: "-", with: "").replacingOccurrences(of: ":", with: "").trimmingCharacters(in: .whitespaces).isEmpty {
-                        continue
-                    }
-                    para.paragraphSpacing = 2
-                    let cells = trimmed.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
-                    let formatted = cells.joined(separator: "  │  ")
-                    result.append(NSAttributedString(string: formatted + "\n", attributes: [
-                        .font: NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular),
-                        .foregroundColor: NSColor.labelColor,
-                        .paragraphStyle: para
-                    ]))
-                } else if trimmed.isEmpty {
-                    result.append(NSAttributedString(string: "\n", attributes: [.font: NSFont.systemFont(ofSize: 6)]))
-                } else {
-                    let displayLine = trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ")
-                        ? "•  " + String(trimmed.dropFirst(2))
-                        : line
-                    if let inline = try? AttributedString(
-                        markdown: displayLine,
-                        options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-                    ) {
-                        let mut = NSMutableAttributedString(attributedString: NSAttributedString(inline))
-                        mut.addAttribute(.foregroundColor, value: NSColor.labelColor, range: NSRange(location: 0, length: mut.length))
-                        mut.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: mut.length))
-                        // Ensure base font on runs without explicit bold/italic/code traits
-                        mut.enumerateAttribute(.font, in: NSRange(location: 0, length: mut.length)) { val, range, _ in
-                            if val == nil {
-                                mut.addAttribute(.font, value: bodyFont, range: range)
-                            }
-                        }
-                        mut.append(NSAttributedString(string: "\n"))
-                        result.append(mut)
-                    } else {
-                        result.append(NSAttributedString(string: displayLine + "\n", attributes: [
-                            .font: bodyFont,
-                            .foregroundColor: NSColor.labelColor,
-                            .paragraphStyle: para
-                        ]))
-                    }
-                }
-            }
-            return result
+    static func renderMarkupAttributedString(_ raw: String, ext: String, baseURL: URL? = nil) -> NSAttributedString {
+        if ext == "md" || ext == "markdown" || ext == "mdx" || ext == "mdown" || ext == "mkd" || ext == "rmd" {
+            return VeloMarkdownRenderer.render(markdown: raw, baseURL: baseURL).attributedString
         }
 
         // Org / LaTeX / fallback clean formatting
@@ -710,6 +676,39 @@ final class DocumentMedia3DPreviewView: NSView {
             markupRenderedScroll.isHidden = true
             markupRawScroll.isHidden = false
         }
+    }
+
+    @objc private func markupTOCSelected() {
+        let idx = markupTOCPopup.indexOfSelectedItem - 1
+        guard idx >= 0, idx < markupHeadings.count else { return }
+        let off = markupHeadings[idx].utf16Offset
+        let maxLen = markupRenderedText.textStorage?.length ?? 0
+        guard off < maxLen else { return }
+        let range = NSRange(location: off, length: min(1, maxLen - off))
+        markupRenderedText.scrollRangeToVisible(range)
+        markupRenderedText.showFindIndicator(for: range)
+    }
+
+    @objc private func markupFindAction() {
+        let q = markupFindField.stringValue
+        guard !q.isEmpty else { return }
+        let activeText = (markupModeSeg.selectedSegment == 2) ? markupRawText : markupRenderedText
+        let content = activeText.string as NSString
+        let curEnd = activeText.selectedRange().location + activeText.selectedRange().length
+        var found = content.range(of: q, options: [.caseInsensitive], range: NSRange(location: min(curEnd, content.length), length: max(0, content.length - min(curEnd, content.length))))
+        if found.location == NSNotFound {
+            found = content.range(of: q, options: [.caseInsensitive])
+        }
+        if found.location != NSNotFound {
+            activeText.setSelectedRange(found)
+            activeText.scrollRangeToVisible(found)
+            activeText.showFindIndicator(for: found)
+        }
+    }
+
+    @objc private func markupCopyPressed() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(markupRawText.string, forType: .string)
     }
 
     @objc private func speedChanged() {

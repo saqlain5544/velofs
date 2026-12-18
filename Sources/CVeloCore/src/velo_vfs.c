@@ -753,22 +753,39 @@ typedef struct {
 } VeloCrawlTask;
 
 typedef struct {
-    VeloArena       *arena;
-    VeloCrawlOptions opts;
-    VeloVisitedSet   visited;
+    VeloArena         *arena;
+    VeloCrawlOptionsEx opts;
+    VeloVisitedSet     visited;
+    dev_t              root_dev;
 
-    VeloCrawlTask   *queue;
-    size_t           q_head;
-    size_t           q_tail;
-    size_t           q_cap;
-    size_t           q_count;
-    size_t           active_workers;
-    bool             shutdown;
+    VeloCrawlTask     *queue;
+    size_t             q_head;
+    size_t             q_tail;
+    size_t             q_cap;
+    size_t             q_count;
+    size_t             active_workers;
+    bool               shutdown;
 
-    pthread_mutex_t  q_mu;
-    pthread_cond_t   q_cv;
+    pthread_mutex_t    q_mu;
+    pthread_cond_t     q_cv;
     atomic_uint_fast32_t added_count;
+    atomic_uint_fast32_t dirs_visited;
+    atomic_uint_fast32_t last_progress_reported;
+    atomic_bool        cancelled;
 } VeloCrawlPool;
+
+static inline bool velo_pool_should_stop(VeloCrawlPool *pool) {
+    if (atomic_load_explicit(&pool->cancelled, memory_order_relaxed)) return true;
+    if (pool->opts.cancel_flag && *pool->opts.cancel_flag != 0) {
+        atomic_store_explicit(&pool->cancelled, true, memory_order_relaxed);
+        return true;
+    }
+    if (pool->opts.max_nodes > 0u &&
+        atomic_load_explicit(&pool->added_count, memory_order_relaxed) >= pool->opts.max_nodes) {
+        return true;
+    }
+    return false;
+}
 
 static int velo_pool_push(VeloCrawlPool *pool, const char *path, VeloNodeID parent_id, uint32_t depth) {
     char *dup = strdup(path);
@@ -805,7 +822,14 @@ static int velo_pool_push(VeloCrawlPool *pool, const char *path, VeloNodeID pare
 
 static bool velo_pool_pop(VeloCrawlPool *pool, VeloCrawlTask *out_task) {
     pthread_mutex_lock(&pool->q_mu);
-    while (pool->q_count == 0) {
+    for (;;) {
+        if (velo_pool_should_stop(pool)) {
+            pool->shutdown = true;
+            pthread_cond_broadcast(&pool->q_cv);
+            pthread_mutex_unlock(&pool->q_mu);
+            return false;
+        }
+        if (pool->q_count > 0) break;
         if (pool->active_workers == 0 || pool->shutdown) {
             pool->shutdown = true;
             pthread_cond_broadcast(&pool->q_cv);
@@ -825,11 +849,45 @@ static bool velo_pool_pop(VeloCrawlPool *pool, VeloCrawlTask *out_task) {
 static void velo_pool_task_done(VeloCrawlPool *pool) {
     pthread_mutex_lock(&pool->q_mu);
     pool->active_workers--;
-    if (pool->q_count == 0 && pool->active_workers == 0) {
+    if ((pool->q_count == 0 && pool->active_workers == 0) || velo_pool_should_stop(pool)) {
         pool->shutdown = true;
         pthread_cond_broadcast(&pool->q_cv);
     }
     pthread_mutex_unlock(&pool->q_mu);
+}
+
+static bool velo_should_skip_slow_dir(const char *parent_path, const char *name, uint16_t name_len) {
+    /* Fast skip of build caches / dependency black holes / virtual cloud mounts during broad crawls (~ or /) */
+    static const char *const kAlwaysSkipNames[] = {
+        "node_modules", ".git", ".build", ".swiftpm", "DerivedData", "CoreSimulator",
+        "__pycache__", ".venv", "venv", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+        ".gradle", ".cargo", ".rustup", ".npm", ".pnpm-store", ".yarn", ".Trash",
+        ".cache", ".m2", ".ivy2", ".pub-cache", ".ollama", ".huggingface", "Pods",
+        "site-packages", "CloudStorage", "Mobile Documents"
+    };
+    for (size_t i = 0; i < sizeof(kAlwaysSkipNames) / sizeof(kAlwaysSkipNames[0]); i++) {
+        size_t kl = strlen(kAlwaysSkipNames[i]);
+        if (kl == name_len && memcmp(name, kAlwaysSkipNames[i], kl) == 0) {
+            return true;
+        }
+    }
+    /* Skip giant macOS ~/Library system subtrees unless user explicitly navigated inside ~/Library */
+    if (parent_path && strstr(parent_path, "/Library") != NULL) {
+        static const char *const kLibSkip[] = {
+            "Caches", "Containers", "Group Containers", "Application Support",
+            "Developer", "Metadata", "Saved Application State", "WebKit",
+            "Logs", "Mail", "Messages", "Photos", "Biome", "Trial",
+            "Suggestions", "CoreData", "Daemon Containers", "HTTPStorages",
+            "Cookies", "Preferences", "Calendars", "Accounts", "Assistant"
+        };
+        for (size_t i = 0; i < sizeof(kLibSkip) / sizeof(kLibSkip[0]); i++) {
+            size_t kl = strlen(kLibSkip[i]);
+            if (kl == name_len && memcmp(name, kLibSkip[i], kl) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 static void *velo_crawl_worker(void *arg) {
@@ -837,11 +895,13 @@ static void *velo_crawl_worker(void *arg) {
     VeloCrawlTask task;
 
     while (velo_pool_pop(pool, &task)) {
-        if (pool->opts.local_mounts_only && !velo_is_local_mount(task.path, NULL)) {
+        if (velo_pool_should_stop(pool)) {
             free(task.path);
             velo_pool_task_done(pool);
             continue;
         }
+
+        uint32_t dirs = atomic_fetch_add(&pool->dirs_visited, 1u) + 1u;
 
         VeloDirListing listing;
         if (velo_list_dir_bulk(task.path, pool->opts.include_hidden, &listing) == 0) {
@@ -849,6 +909,9 @@ static void *velo_crawl_worker(void *arg) {
             bool parent_is_root = (parent_len == 1u && task.path[0] == '/');
 
             for (size_t i = 0; i < listing.count; i++) {
+                if ((i & 63u) == 0u && velo_pool_should_stop(pool)) {
+                    break;
+                }
                 const VeloDirEntry *e = &listing.entries[i];
                 VeloNodeID nid = velo_arena_add_node(
                     pool->arena,
@@ -865,15 +928,25 @@ static void *velo_crawl_worker(void *arg) {
                     VELO_GIT_NONE,
                     0u
                 );
+                uint32_t cur_added = 0u;
                 if (nid != VELO_NODE_INVALID) {
-                    atomic_fetch_add(&pool->added_count, 1u);
+                    cur_added = atomic_fetch_add(&pool->added_count, 1u) + 1u;
+                    if (pool->opts.progress_cb && pool->opts.progress_interval_nodes > 0u) {
+                        uint32_t prev = atomic_load_explicit(&pool->last_progress_reported, memory_order_relaxed);
+                        if (cur_added >= prev + pool->opts.progress_interval_nodes &&
+                            atomic_compare_exchange_strong(&pool->last_progress_reported, &prev, cur_added)) {
+                            pool->opts.progress_cb(pool->opts.progress_ctx, cur_added, dirs);
+                        }
+                    }
                 } else {
                     continue;
                 }
 
                 if ((e->flags & VELO_FLAG_DIR) &&
                     task.depth < pool->opts.max_depth &&
-                    !(pool->opts.skip_dataless_contents && (e->flags & VELO_FLAG_DATALESS))) {
+                    !(pool->opts.skip_dataless_contents && (e->flags & VELO_FLAG_DATALESS)) &&
+                    !(pool->opts.skip_slow_virtual_dirs && velo_should_skip_slow_dir(task.path, e->name, e->name_len)) &&
+                    !velo_pool_should_stop(pool)) {
                     if (velo_visited_insert(&pool->visited, e->dev, e->ino)) {
                         size_t child_cap = parent_len + 1u + (size_t)e->name_len + 1u;
                         char stack_child[PATH_MAX];
@@ -889,6 +962,11 @@ static void *velo_crawl_worker(void *arg) {
                         } else {
                             snprintf(child_path, child_cap, "%s/%s", task.path, e->name);
                         }
+                        if (pool->opts.local_mounts_only && e->dev != pool->root_dev &&
+                            !velo_is_local_mount(child_path, NULL)) {
+                            free(heap_child);
+                            continue;
+                        }
                         (void)velo_pool_push(pool, child_path, nid, task.depth + 1u);
                         free(heap_child);
                     }
@@ -903,13 +981,17 @@ static void *velo_crawl_worker(void *arg) {
     return NULL;
 }
 
-int velo_crawl_tree(
+int velo_crawl_tree_ex(
     VeloArena *arena,
     const char *root_path,
-    const VeloCrawlOptions *opts,
-    uint32_t *out_added
+    const VeloCrawlOptionsEx *opts,
+    VeloNodeID *out_root_id,
+    uint32_t *out_added,
+    bool *out_cancelled
 ) {
+    if (out_root_id) *out_root_id = VELO_NODE_INVALID;
     if (out_added) *out_added = 0;
+    if (out_cancelled) *out_cancelled = false;
     if (!arena || !root_path || !*root_path) return -1;
 
     char clean_root[PATH_MAX];
@@ -922,16 +1004,23 @@ int velo_crawl_tree(
         return -1;
     }
 
-    VeloCrawlOptions eff = {
-        .max_threads = 4u,
-        .max_depth = UINT32_MAX,
-        .include_hidden = false,
-        .skip_dataless_contents = true,
-        .local_mounts_only = true
-    };
+    VeloCrawlOptionsEx eff;
+    memset(&eff, 0, sizeof(eff));
+    eff.max_threads = 4u;
+    eff.max_depth = UINT32_MAX;
+    eff.max_nodes = 0u;
+    eff.include_hidden = false;
+    eff.skip_dataless_contents = true;
+    eff.local_mounts_only = true;
+    eff.progress_interval_nodes = 4096u;
     if (opts) eff = *opts;
     if (eff.max_threads == 0u) eff.max_threads = 4u;
     if (eff.max_threads > 16u) eff.max_threads = 16u;
+
+    if (eff.cancel_flag && *eff.cancel_flag != 0) {
+        if (out_cancelled) *out_cancelled = true;
+        return 0;
+    }
 
     uint32_t root_flags = VELO_FLAG_NONE;
     if (S_ISDIR(st.st_mode)) {
@@ -965,9 +1054,11 @@ int velo_crawl_tree(
         0u
     );
     if (root_id == VELO_NODE_INVALID) return -1;
+    if (out_root_id) *out_root_id = root_id;
 
     if (!S_ISDIR(st.st_mode) || eff.max_depth == 0u ||
-        (eff.skip_dataless_contents && (root_flags & VELO_FLAG_DATALESS))) {
+        (eff.skip_dataless_contents && (root_flags & VELO_FLAG_DATALESS)) ||
+        (eff.local_mounts_only && !velo_is_local_mount(clean_root, NULL))) {
         if (out_added) *out_added = 1u;
         return 0;
     }
@@ -976,7 +1067,11 @@ int velo_crawl_tree(
     memset(&pool, 0, sizeof(pool));
     pool.arena = arena;
     pool.opts = eff;
+    pool.root_dev = st.st_dev;
     atomic_init(&pool.added_count, 1u);
+    atomic_init(&pool.dirs_visited, 0u);
+    atomic_init(&pool.last_progress_reported, 0u);
+    atomic_init(&pool.cancelled, false);
 
     if (velo_visited_init(&pool.visited, 4096u) != 0) {
         return -1;
@@ -1007,11 +1102,40 @@ int velo_crawl_tree(
         pthread_join(threads[t], NULL);
     }
 
-    if (out_added) *out_added = atomic_load(&pool.added_count);
+    /* Drain any unpopped queued tasks on early cancellation / node-cap stop */
+    for (size_t i = 0; i < pool.q_count; i++) {
+        free(pool.queue[(pool.q_head + i) % pool.q_cap].path);
+    }
+
+    uint32_t final_added = atomic_load(&pool.added_count);
+    uint32_t final_dirs = atomic_load(&pool.dirs_visited);
+    bool was_cancelled = atomic_load(&pool.cancelled);
+    if (out_added) *out_added = final_added;
+    if (out_cancelled) *out_cancelled = was_cancelled;
+    if (eff.progress_cb && !was_cancelled) {
+        eff.progress_cb(eff.progress_ctx, final_added, final_dirs);
+    }
 
     velo_visited_destroy(&pool.visited);
     pthread_mutex_destroy(&pool.q_mu);
     pthread_cond_destroy(&pool.q_cv);
     free(pool.queue);
     return 0;
+}
+
+int velo_crawl_tree(
+    VeloArena *arena,
+    const char *root_path,
+    const VeloCrawlOptions *opts,
+    uint32_t *out_added
+) {
+    VeloCrawlOptionsEx ex;
+    memset(&ex, 0, sizeof(ex));
+    ex.max_threads = opts ? opts->max_threads : 4u;
+    ex.max_depth = opts ? opts->max_depth : UINT32_MAX;
+    ex.max_nodes = 0u;
+    ex.include_hidden = opts ? opts->include_hidden : false;
+    ex.skip_dataless_contents = opts ? opts->skip_dataless_contents : true;
+    ex.local_mounts_only = opts ? opts->local_mounts_only : true;
+    return velo_crawl_tree_ex(arena, root_path, &ex, NULL, out_added, NULL);
 }

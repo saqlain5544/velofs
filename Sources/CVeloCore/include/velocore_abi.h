@@ -172,6 +172,36 @@ typedef struct {
 
 int velo_crawl_tree(VeloArena *arena, const char *root_path, const VeloCrawlOptions *opts, uint32_t *out_added);
 
+/* Streaming cancellable recursive crawler with progress callback & node cap */
+typedef void (*VeloCrawlProgressCallback)(
+    void *ctx,
+    uint32_t nodes_indexed,
+    uint32_t dirs_visited
+);
+
+typedef struct {
+    uint32_t max_threads;
+    uint32_t max_depth;
+    uint32_t max_nodes;               /* 0 = unlimited */
+    bool     include_hidden;
+    bool     skip_dataless_contents;
+    bool     local_mounts_only;
+    bool     skip_slow_virtual_dirs;  /* skip CloudStorage/Caches/CoreSimulator/node_modules/.build when crawling broad roots like ~ */
+    const volatile int *cancel_flag;
+    VeloCrawlProgressCallback progress_cb;
+    void    *progress_ctx;
+    uint32_t progress_interval_nodes; /* e.g. 4096 */
+} VeloCrawlOptionsEx;
+
+int velo_crawl_tree_ex(
+    VeloArena *arena,
+    const char *root_path,
+    const VeloCrawlOptionsEx *opts,
+    VeloNodeID *out_root_id,
+    uint32_t *out_added,
+    bool *out_cancelled
+);
+
 VeloFileKind velo_stat_classify(const char *path, int *out_errno, uint64_t *out_size, uint32_t *out_flags, mode_t *out_mode);
 bool velo_normalize_firmlink(const char *in_path, char *out_path, size_t out_cap);
 bool velo_is_local_mount(const char *path, int *out_errno);
@@ -408,7 +438,115 @@ int velo_content_search(
     size_t max_matches,
     VeloContentResults *out_results
 );
+int velo_content_search_files(
+    const char *const *file_paths,
+    size_t file_count,
+    const char *pattern,
+    bool use_regex,
+    bool case_sensitive,
+    bool stop_after_first_match_per_file,
+    size_t max_matches,
+    const volatile int *cancel_flag,
+    VeloContentResults *out_results
+);
+bool velo_file_is_text_probe(const char *path);
 void velo_content_results_free(VeloContentResults *results);
+
+/* =========================================================================
+ * 4B. Composable C17 Multi-Threaded Pipe & Regex Arena Evaluator (velo_pipe.c)
+ * ========================================================================= */
+
+typedef enum {
+    VELO_SEMANTIC_ANY        = 0,
+    VELO_SEMANTIC_TEXT       = 1,
+    VELO_SEMANTIC_CODE       = 2,
+    VELO_SEMANTIC_JSON       = 3,
+    VELO_SEMANTIC_MARKDOWN   = 4,
+    VELO_SEMANTIC_DATA       = 5,
+    VELO_SEMANTIC_IMAGE      = 6,
+    VELO_SEMANTIC_VIDEO      = 7,
+    VELO_SEMANTIC_AUDIO      = 8,
+    VELO_SEMANTIC_MEDIA      = 9,
+    VELO_SEMANTIC_ARCHIVE    = 10,
+    VELO_SEMANTIC_DOCUMENT   = 11,
+    VELO_SEMANTIC_BINARY     = 12,
+    VELO_SEMANTIC_EXECUTABLE = 13,
+    VELO_SEMANTIC_FONT       = 14,
+    VELO_SEMANTIC_MODEL3D    = 15
+} VeloSemanticType;
+
+typedef enum {
+    VELO_REGEX_TARGET_NAME = 0,
+    VELO_REGEX_TARGET_PATH = 1,
+    VELO_REGEX_TARGET_EXT  = 2
+} VeloRegexTarget;
+
+typedef struct {
+    const char      *pattern;
+    VeloRegexTarget  target;
+    bool             case_sensitive;
+    bool             negated;
+} VeloRegexFilter;
+
+typedef enum {
+    VELO_PIPE_SORT_SCORE = 0,
+    VELO_PIPE_SORT_NAME  = 1,
+    VELO_PIPE_SORT_SIZE  = 2,
+    VELO_PIPE_SORT_MTIME = 3,
+    VELO_PIPE_SORT_DEPTH = 4
+} VeloPipeSortKey;
+
+typedef struct {
+    const char            *fuzzy_query;
+    VeloFilterType         type_filter;
+    bool                   type_negated;
+    VeloSemanticType       semantic_type;
+    bool                   semantic_negated;
+    bool                   probe_extensionless_text;
+    const char *const     *extensions;
+    size_t                 ext_count;
+    const char *const     *excluded_extensions;
+    size_t                 excluded_ext_count;
+    const VeloRegexFilter *regex_filters;
+    size_t                 regex_count;
+    int64_t                min_size;
+    int64_t                max_size;
+    bool                   min_size_exclusive;
+    bool                   max_size_exclusive;
+    int64_t                mtime_after_sec;
+    int64_t                mtime_before_sec;
+    int64_t                birthtime_after_sec;
+    int64_t                birthtime_before_sec;
+    int32_t                min_depth;
+    int32_t                max_depth;
+    int8_t                 hidden_filter;
+    int8_t                 dataless_filter;
+    int8_t                 executable_filter;
+    int8_t                 git_filter;
+    VeloNodeID             scope_parent_id;
+    bool                   exclude_scope_root;
+    VeloPipeSortKey        sort_key;
+    bool                   sort_ascending;
+    size_t                 max_results;
+    const volatile int    *cancel_flag;
+} VeloPipeFilterSpec;
+
+typedef struct {
+    VeloFuzzyMatch *matches;
+    size_t          count;
+    size_t          total_matched;
+    size_t          nodes_scanned;
+    double          elapsed_ms;
+    bool            cancelled;
+    int             regex_error_index;
+} VeloPipeResults;
+
+int  velo_pipe_eval_arena(
+    const VeloArena *arena,
+    const VeloPipeFilterSpec *spec,
+    VeloPipeResults *out_results
+);
+void velo_pipe_results_free(VeloPipeResults *results);
 
 /* =========================================================================
  * 5. NEON Hashing, Deep Forensics, Git & Mach-O

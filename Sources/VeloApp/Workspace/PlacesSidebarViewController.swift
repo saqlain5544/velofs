@@ -75,7 +75,6 @@ public final class PlacesSidebarViewController: NSViewController, NSTableViewDat
         root.addSubview(scroll)
 
         NSLayoutConstraint.activate([
-            root.widthAnchor.constraint(greaterThanOrEqualToConstant: 160),
             scroll.topAnchor.constraint(equalTo: root.topAnchor),
             scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor),
@@ -291,6 +290,7 @@ public final class PlacesSidebarViewController: NSViewController, NSTableViewDat
         stack.alignment = .centerY
         stack.spacing = 6
         stack.edgeInsets = NSEdgeInsets(top: 2, left: 6, bottom: 2, right: 6)
+        stack.veloAllowSplitResize()
         return stack
     }
 }
@@ -330,6 +330,7 @@ private final class VolumeSidebarCell: NSView {
         vStack.orientation = .vertical
         vStack.alignment = .leading
         vStack.spacing = 1.5
+        vStack.veloAllowSplitResize()
 
         var views: [NSView] = [icon, vStack]
         if isEjectable {
@@ -350,10 +351,11 @@ private final class VolumeSidebarCell: NSView {
         hStack.spacing = 6
         hStack.edgeInsets = NSEdgeInsets(top: 2, left: 6, bottom: 2, right: 6)
         hStack.translatesAutoresizingMaskIntoConstraints = false
+        hStack.veloAllowSplitResize()
         addSubview(hStack)
 
         NSLayoutConstraint.activate([
-            bar.widthAnchor.constraint(equalToConstant: 112),
+            bar.widthAnchor.constraint(equalTo: vStack.widthAnchor),
             bar.heightAnchor.constraint(equalToConstant: 3),
             hStack.topAnchor.constraint(equalTo: topAnchor),
             hStack.leadingAnchor.constraint(equalTo: leadingAnchor),

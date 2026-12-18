@@ -3,6 +3,97 @@ import Darwin
 import Foundation
 import os
 
+// MARK: - VeloCancelFlag (Thread-Safe C Cancellation Token)
+
+public final class VeloCancelFlag: @unchecked Sendable {
+    private let storage: UnsafeMutablePointer<Int32>
+
+    public init() {
+        let ptr = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+        ptr.initialize(to: 0)
+        self.storage = ptr
+    }
+
+    deinit {
+        storage.deinitialize(count: 1)
+        storage.deallocate()
+    }
+
+    public func cancel() {
+        storage.pointee = 1
+    }
+
+    public var isCancelled: Bool {
+        storage.pointee != 0
+    }
+
+    public var rawPointer: UnsafePointer<Int32> {
+        UnsafePointer(storage)
+    }
+}
+
+public struct VeloPipeRegexFilterSwift: Sendable, Equatable {
+    public let pattern: String
+    public let target: VeloRegexTarget
+    public let caseSensitive: Bool
+    public let negated: Bool
+
+    public init(pattern: String, target: VeloRegexTarget, caseSensitive: Bool, negated: Bool = false) {
+        self.pattern = pattern
+        self.target = target
+        self.caseSensitive = caseSensitive
+        self.negated = negated
+    }
+}
+
+public struct VeloPipeEvalSpecSwift: Sendable {
+    public var fuzzyQuery: String?
+    public var typeFilter: VeloFilterType = VELO_FILTER_TYPE_ANY
+    public var typeNegated: Bool = false
+    public var semanticType: VeloSemanticType = VELO_SEMANTIC_ANY
+    public var semanticNegated: Bool = false
+    public var probeExtensionlessText: Bool = true
+    public var extensions: [String] = []
+    public var excludedExtensions: [String] = []
+    public var regexFilters: [VeloPipeRegexFilterSwift] = []
+    public var minSize: Int64 = -1
+    public var maxSize: Int64 = -1
+    public var minSizeExclusive: Bool = false
+    public var maxSizeExclusive: Bool = false
+    public var mtimeAfterSec: Int64 = -1
+    public var mtimeBeforeSec: Int64 = -1
+    public var birthtimeAfterSec: Int64 = -1
+    public var birthtimeBeforeSec: Int64 = -1
+    public var minDepth: Int32 = -1
+    public var maxDepth: Int32 = -1
+    public var hiddenFilter: Int8 = -1
+    public var datalessFilter: Int8 = -1
+    public var executableFilter: Int8 = -1
+    public var gitFilter: Int8 = -1
+    public var scopeParentID: UInt32 = VELO_NODE_INVALID
+    public var excludeScopeRoot: Bool = true
+    public var sortKey: VeloPipeSortKey = VELO_PIPE_SORT_SCORE
+    public var sortAscending: Bool = false
+    public var maxResults: Int = 1000
+
+    public init() {}
+}
+
+public struct VeloPipeEvalOutput: Sendable {
+    public let matches: [VeloFuzzyResultItem]
+    public let totalMatched: Int
+    public let nodesScanned: Int
+    public let elapsedMs: Double
+    public let cancelled: Bool
+    public let regexErrorIndex: Int
+}
+
+public struct VeloCrawlStreamingResult: Sendable {
+    public let rootNodeID: UInt32
+    public let nodesAdded: UInt32
+    public let cancelled: Bool
+}
+
 // MARK: - Error Type
 
 public struct VeloCoreError: Error, Sendable, LocalizedError, Equatable {
@@ -495,6 +586,176 @@ public final class VeloArenaHandle: @unchecked Sendable {
         return added
     }
 
+    private final class CrawlProgressBox: @unchecked Sendable {
+        let handler: @Sendable (UInt32, UInt32) -> Void
+        init(handler: @escaping @Sendable (UInt32, UInt32) -> Void) {
+            self.handler = handler
+        }
+    }
+
+    @discardableResult
+    public func crawlTreeStreaming(
+        rootPath: String,
+        maxThreads: UInt32 = 6,
+        maxDepth: UInt32 = 64,
+        maxNodes: UInt32 = 1_500_000,
+        includeHidden: Bool = false,
+        skipDatalessContents: Bool = true,
+        localMountsOnly: Bool = true,
+        skipSlowVirtualDirs: Bool = false,
+        progressIntervalNodes: UInt32 = 4096,
+        cancelFlag: VeloCancelFlag? = nil,
+        onProgress: (@Sendable (_ nodesIndexed: UInt32, _ dirsVisited: UInt32) -> Void)? = nil
+    ) throws -> VeloCrawlStreamingResult {
+        guard let ptr = rawPointer else {
+            throw VeloCoreError(errnoCode: EINVAL, operation: "velo_crawl_tree_ex", message: "Arena destroyed")
+        }
+        let progBox = onProgress.map { CrawlProgressBox(handler: $0) }
+        let progCtx = progBox.map { Unmanaged.passUnretained($0).toOpaque() }
+        let cProg: VeloCrawlProgressCallback? = progBox == nil ? nil : { ctx, nodes, dirs in
+            guard let ctx else { return }
+            let box = Unmanaged<CrawlProgressBox>.fromOpaque(ctx).takeUnretainedValue()
+            box.handler(nodes, dirs)
+        }
+        var cOpts = VeloCrawlOptionsEx(
+            max_threads: maxThreads,
+            max_depth: maxDepth,
+            max_nodes: maxNodes,
+            include_hidden: includeHidden,
+            skip_dataless_contents: skipDatalessContents,
+            local_mounts_only: localMountsOnly,
+            skip_slow_virtual_dirs: skipSlowVirtualDirs,
+            cancel_flag: cancelFlag?.rawPointer,
+            progress_cb: cProg,
+            progress_ctx: progCtx,
+            progress_interval_nodes: progressIntervalNodes
+        )
+        var rootID: VeloNodeID = VELO_NODE_INVALID
+        var added: UInt32 = 0
+        var cancelled = false
+        let rc = withExtendedLifetime((progBox, cancelFlag)) {
+            rootPath.withCString { cPath in
+                velo_crawl_tree_ex(ptr, cPath, &cOpts, &rootID, &added, &cancelled)
+            }
+        }
+        if rc != 0 {
+            throw VeloCoreError(errnoCode: errno != 0 ? errno : EIO, operation: "velo_crawl_tree_ex")
+        }
+        return VeloCrawlStreamingResult(rootNodeID: rootID, nodesAdded: added, cancelled: cancelled)
+    }
+
+    public func evalPipe(
+        _ spec: VeloPipeEvalSpecSwift,
+        cancelFlag: VeloCancelFlag? = nil
+    ) throws -> VeloPipeEvalOutput {
+        guard let ptr = rawPointer else {
+            throw VeloCoreError(errnoCode: EINVAL, operation: "velo_pipe_eval_arena", message: "Arena destroyed")
+        }
+
+        let fuzzyCStr = spec.fuzzyQuery.flatMap { $0.isEmpty ? nil : strdup($0) }
+        defer { if let fuzzyCStr { free(fuzzyCStr) } }
+
+        let extCStrs = spec.extensions.map { strdup($0) }
+        defer { for p in extCStrs { if let p { free(p) } } }
+        let extPtrs: [UnsafePointer<CChar>?] = extCStrs.map { $0.map { UnsafePointer($0) } }
+
+        let exExtCStrs = spec.excludedExtensions.map { strdup($0) }
+        defer { for p in exExtCStrs { if let p { free(p) } } }
+        let exExtPtrs: [UnsafePointer<CChar>?] = exExtCStrs.map { $0.map { UnsafePointer($0) } }
+
+        let regexPatCStrs = spec.regexFilters.map { strdup($0.pattern) }
+        defer { for p in regexPatCStrs { if let p { free(p) } } }
+        var cRegexFilters: [VeloRegexFilter] = []
+        cRegexFilters.reserveCapacity(spec.regexFilters.count)
+        for (idx, rf) in spec.regexFilters.enumerated() {
+            cRegexFilters.append(VeloRegexFilter(
+                pattern: regexPatCStrs[idx].map { UnsafePointer($0) },
+                target: rf.target,
+                case_sensitive: rf.caseSensitive,
+                negated: rf.negated
+            ))
+        }
+
+        var results = VeloPipeResults()
+        let rc: Int32 = withExtendedLifetime(cancelFlag) {
+            extPtrs.withUnsafeBufferPointer { extBuf in
+                exExtPtrs.withUnsafeBufferPointer { exExtBuf in
+                    cRegexFilters.withUnsafeBufferPointer { reBuf in
+                        var cSpec = VeloPipeFilterSpec(
+                            fuzzy_query: fuzzyCStr.map { UnsafePointer($0) },
+                            type_filter: spec.typeFilter,
+                            type_negated: spec.typeNegated,
+                            semantic_type: spec.semanticType,
+                            semantic_negated: spec.semanticNegated,
+                            probe_extensionless_text: spec.probeExtensionlessText,
+                            extensions: extBuf.baseAddress,
+                            ext_count: extBuf.count,
+                            excluded_extensions: exExtBuf.baseAddress,
+                            excluded_ext_count: exExtBuf.count,
+                            regex_filters: reBuf.baseAddress,
+                            regex_count: reBuf.count,
+                            min_size: spec.minSize,
+                            max_size: spec.maxSize,
+                            min_size_exclusive: spec.minSizeExclusive,
+                            max_size_exclusive: spec.maxSizeExclusive,
+                            mtime_after_sec: spec.mtimeAfterSec,
+                            mtime_before_sec: spec.mtimeBeforeSec,
+                            birthtime_after_sec: spec.birthtimeAfterSec,
+                            birthtime_before_sec: spec.birthtimeBeforeSec,
+                            min_depth: spec.minDepth,
+                            max_depth: spec.maxDepth,
+                            hidden_filter: spec.hiddenFilter,
+                            dataless_filter: spec.datalessFilter,
+                            executable_filter: spec.executableFilter,
+                            git_filter: spec.gitFilter,
+                            scope_parent_id: spec.scopeParentID,
+                            exclude_scope_root: spec.excludeScopeRoot,
+                            sort_key: spec.sortKey,
+                            sort_ascending: spec.sortAscending,
+                            max_results: spec.maxResults,
+                            cancel_flag: cancelFlag?.rawPointer
+                        )
+                        return velo_pipe_eval_arena(ptr, &cSpec, &results)
+                    }
+                }
+            }
+        }
+        defer { velo_pipe_results_free(&results) }
+
+        if rc != 0 {
+            if results.regex_error_index >= 0 {
+                throw VeloCoreError(
+                    errnoCode: EINVAL,
+                    operation: "velo_pipe_eval_arena",
+                    message: "Invalid regular expression at filter #\(results.regex_error_index + 1)"
+                )
+            }
+            throw VeloCoreError(errnoCode: errno != 0 ? errno : EIO, operation: "velo_pipe_eval_arena")
+        }
+
+        var items: [VeloFuzzyResultItem] = []
+        items.reserveCapacity(results.count)
+        if let base = results.matches {
+            for i in 0..<results.count {
+                let m = base[i]
+                let posCount = min(Int(m.match_count), Int(VELO_MAX_MATCH_POSITIONS))
+                let positions: [UInt16] = withUnsafeBytes(of: m.match_positions) { raw in
+                    let typed = raw.bindMemory(to: UInt16.self)
+                    return Array(typed.prefix(posCount))
+                }
+                items.append(VeloFuzzyResultItem(nodeID: m.node_id, score: m.score, matchPositions: positions))
+            }
+        }
+        return VeloPipeEvalOutput(
+            matches: items,
+            totalMatched: results.total_matched,
+            nodesScanned: results.nodes_scanned,
+            elapsedMs: results.elapsed_ms,
+            cancelled: results.cancelled,
+            regexErrorIndex: Int(results.regex_error_index)
+        )
+    }
+
     public func fuzzySearch(
         query rawQuery: String,
         scopeParentID: UInt32 = VELO_NODE_INVALID,
@@ -747,6 +1008,75 @@ public enum VeloVFS {
             filesSkippedBinary: results.files_skipped_binary,
             elapsedMs: results.elapsed_ms
         )
+    }
+
+    public static func contentSearchFiles(
+        paths: [String],
+        pattern: String,
+        useRegex: Bool = false,
+        caseSensitive: Bool = false,
+        stopAfterFirstPerFile: Bool = false,
+        maxMatches: Int = 2000,
+        cancelFlag: VeloCancelFlag? = nil
+    ) throws -> VeloContentSearchOutput {
+        guard !paths.isEmpty else {
+            return VeloContentSearchOutput(matches: [], filesScanned: 0, filesSkippedDataless: 0, filesSkippedBinary: 0, elapsedMs: 0)
+        }
+        let cPaths = paths.map { strdup($0) }
+        defer { for p in cPaths { if let p { free(p) } } }
+        let ptrs: [UnsafePointer<CChar>?] = cPaths.map { $0.map { UnsafePointer($0) } }
+
+        var results = VeloContentResults()
+        let rc: Int32 = withExtendedLifetime(cancelFlag) {
+            ptrs.withUnsafeBufferPointer { buf in
+                pattern.withCString { cPat in
+                    velo_content_search_files(
+                        buf.baseAddress,
+                        buf.count,
+                        cPat,
+                        useRegex,
+                        caseSensitive,
+                        stopAfterFirstPerFile,
+                        maxMatches,
+                        cancelFlag?.rawPointer,
+                        &results
+                    )
+                }
+            }
+        }
+        defer { velo_content_results_free(&results) }
+        guard rc == 0 else {
+            throw VeloCoreError(errnoCode: errno != 0 ? errno : EINVAL, operation: "velo_content_search_files")
+        }
+
+        var items: [VeloContentMatchItem] = []
+        items.reserveCapacity(results.count)
+        if let base = results.matches {
+            for i in 0..<results.count {
+                let m = base[i]
+                let filePath = m.file_path.map { String(cString: $0) } ?? ""
+                let preview = m.line_preview.map { String(cString: $0) } ?? ""
+                items.append(VeloContentMatchItem(
+                    filePath: filePath,
+                    lineNumber: m.line_number,
+                    byteOffset: m.byte_offset,
+                    matchColumn: m.match_col,
+                    matchLength: m.match_len,
+                    linePreview: preview
+                ))
+            }
+        }
+        return VeloContentSearchOutput(
+            matches: items,
+            filesScanned: results.files_scanned,
+            filesSkippedDataless: results.files_skipped_dataless,
+            filesSkippedBinary: results.files_skipped_binary,
+            elapsedMs: results.elapsed_ms
+        )
+    }
+
+    public static func isTextFileProbe(path: String) -> Bool {
+        path.withCString { velo_file_is_text_probe($0) }
     }
 
     /// Direct scalar Smith-Waterman fuzzy score helper for UI ranking (e.g. Command Palette).

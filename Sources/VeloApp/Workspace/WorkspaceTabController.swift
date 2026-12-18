@@ -15,6 +15,8 @@ public final class WorkspaceTabController: NSViewController, NSTableViewDataSour
     public var onDirectoryChanged: ((URL, Bool, Bool) -> Void)?
     public var onLayoutChanged: ((VeloLayoutMode) -> Void)?
     public var onSelectionChanged: (([BrowserFileItem], VeloArenaHandle?) -> Void)?
+    public var onSearchStateChanged: (([VeloPipeStageSummary], String?, String?) -> Void)?
+    public var onSearchBannerUpdated: ((VeloSearchBannerState) -> Void)?
     public var onRequestCommand: ((String, [BrowserFileItem]) -> Void)?
     public var onOpenFile: ((URL) -> Void)?
 
@@ -25,6 +27,8 @@ public final class WorkspaceTabController: NSViewController, NSTableViewDataSour
     private let tabStripView = NSView()
     private let tabButtonsStack = NSStackView()
     private let newTabButton = NSButton(title: "+", target: nil, action: nil)
+    private let searchBanner = SearchStatusBannerView(frame: .zero)
+    private var searchBannerHeightConstraint: NSLayoutConstraint?
     private let contentHost = NSView()
     private let contentSearchPanel = NSView()
     private let contentSearchHeader = NSTextField(labelWithString: "")
@@ -62,6 +66,7 @@ public final class WorkspaceTabController: NSViewController, NSTableViewDataSour
         tabButtonsStack.alignment = .centerY
         tabButtonsStack.spacing = 4
         tabButtonsStack.translatesAutoresizingMaskIntoConstraints = false
+        tabButtonsStack.veloAllowSplitResize()
 
         newTabButton.bezelStyle = .inline
         newTabButton.font = .systemFont(ofSize: 13, weight: .medium)
@@ -77,15 +82,27 @@ public final class WorkspaceTabController: NSViewController, NSTableViewDataSour
         tabStripView.addSubview(newTabButton)
         tabStripView.addSubview(tabBorder)
 
+        searchBanner.isHidden = true
+        searchBanner.translatesAutoresizingMaskIntoConstraints = false
+        searchBanner.onScopeChanged = { [weak self] hereOnly in
+            self?.activePane?.setSearchScopeHereOnly(hereOnly)
+        }
+        searchBanner.onClearRequested = { [weak self] in
+            self?.activePane?.applyFuzzyFilter(query: "", globalScope: false)
+        }
+
         contentHost.translatesAutoresizingMaskIntoConstraints = false
         setupContentSearchPanel()
         statusBar.translatesAutoresizingMaskIntoConstraints = false
 
         root.addSubview(tabStripView)
+        root.addSubview(searchBanner)
         root.addSubview(contentHost)
         root.addSubview(contentSearchPanel)
         root.addSubview(statusBar)
 
+        let bannerH = searchBanner.heightAnchor.constraint(equalToConstant: 0)
+        self.searchBannerHeightConstraint = bannerH
         let panelH = contentSearchPanel.heightAnchor.constraint(equalToConstant: 0)
         self.contentPanelHeightConstraint = panelH
 
@@ -107,7 +124,12 @@ public final class WorkspaceTabController: NSViewController, NSTableViewDataSour
             tabBorder.trailingAnchor.constraint(equalTo: tabStripView.trailingAnchor),
             tabBorder.bottomAnchor.constraint(equalTo: tabStripView.bottomAnchor),
 
-            contentHost.topAnchor.constraint(equalTo: tabStripView.bottomAnchor),
+            searchBanner.topAnchor.constraint(equalTo: tabStripView.bottomAnchor),
+            searchBanner.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            searchBanner.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            bannerH,
+
+            contentHost.topAnchor.constraint(equalTo: searchBanner.bottomAnchor),
             contentHost.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             contentHost.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             contentHost.bottomAnchor.constraint(equalTo: contentSearchPanel.topAnchor),
@@ -142,6 +164,7 @@ public final class WorkspaceTabController: NSViewController, NSTableViewDataSour
         topBar.alignment = .centerY
         topBar.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
         topBar.translatesAutoresizingMaskIntoConstraints = false
+        topBar.veloAllowSplitResize()
 
         let colFile = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("file"))
         colFile.title = "File : Line"
@@ -300,6 +323,7 @@ public final class WorkspaceTabController: NSViewController, NSTableViewDataSour
 
     public func applyTheme(_ palette: VeloThemePalette) {
         tabStripView.layer?.backgroundColor = palette.surface.cgColor
+        searchBanner.applyTheme(palette)
         contentSearchPanel.layer?.backgroundColor = palette.elevatedSurface.cgColor
         statusBar.applyTheme(palette)
         rebuildTabStrip()
@@ -372,6 +396,27 @@ public final class WorkspaceTabController: NSViewController, NSTableViewDataSour
                 indexedCount: indexed,
                 fuzzyMs: fuzzyMs
             )
+        }
+        pane.onSearchStateChanged = { [weak self, weak pane] stages, err, status in
+            guard let self, let pane, self.activePane === pane else { return }
+            self.onSearchStateChanged?(stages, err, status)
+            if let status {
+                self.statusBar.updateTelemetryOverride(status)
+            } else {
+                self.statusBar.updateTelemetryOverride(nil)
+            }
+        }
+        pane.onSearchBannerUpdated = { [weak self, weak pane] state in
+            guard let self, let pane, self.activePane === pane else { return }
+            if state.isActive {
+                self.searchBanner.isHidden = false
+                self.searchBannerHeightConstraint?.constant = 30
+                self.searchBanner.update(state: state)
+            } else {
+                self.searchBanner.isHidden = true
+                self.searchBannerHeightConstraint?.constant = 0
+            }
+            self.onSearchBannerUpdated?(state)
         }
         pane.onRequestAction = { [weak self] actionID, items in
             self?.onRequestCommand?(actionID, items)

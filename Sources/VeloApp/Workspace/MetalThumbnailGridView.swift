@@ -299,14 +299,16 @@ public final class MetalThumbnailGridView: NSView, MTKViewDelegate {
         mtkView.needsDisplay = true
     }
 
-    private func gridMetrics() -> (cols: Int, cellW: CGFloat, cellH: CGFloat, pad: CGFloat) {
+    private func gridMetrics() -> (cols: Int, cellW: CGFloat, cellH: CGFloat, pad: CGFloat, originX: CGFloat) {
         let pad: CGFloat = 14
         let labelH: CGFloat = 28
         let cellW = cellThumbSize + 18
         let cellH = cellThumbSize + labelH + 12
         let availW = max(cellW + pad * 2, scrollView.contentSize.width)
         let cols = max(1, Int((availW - pad) / (cellW + pad)))
-        return (cols, cellW, cellH, pad)
+        let totalGridW = CGFloat(cols) * cellW + CGFloat(max(0, cols - 1)) * pad
+        let originX = max(pad, floor((availW - totalGridW) * 0.5))
+        return (cols, cellW, cellH, pad, originX)
     }
 
     private func relayoutGrid() {
@@ -355,10 +357,10 @@ public final class MetalThumbnailGridView: NSView, MTKViewDelegate {
                     guard idx < items.count else { break }
                     let item = items[idx]
 
-                    let cellX = m.pad + CGFloat(col) * (m.cellW + m.pad)
+                    let cellX = m.originX + CGFloat(col) * (m.cellW + m.pad)
                     let cellY = m.pad + CGFloat(row) * (m.cellH + m.pad)
                     let thumbX = cellX + (m.cellW - cellThumbSize) * 0.5
-                    let thumbY = cellY + 4
+                    let thumbY = cellY + 6
 
                     // Convert document coords to viewport-local top-down coords
                     let localX = Float(thumbX - visibleRect.minX)
@@ -548,7 +550,7 @@ private final class GridDocumentOverlayView: NSView {
     private var items: [BrowserFileItem] = []
     private var selected: Set<Int> = []
     private var thumbSize: CGFloat = 112
-    private var metrics: (cols: Int, cellW: CGFloat, cellH: CGFloat, pad: CGFloat) = (1, 130, 152, 14)
+    private var metrics: (cols: Int, cellW: CGFloat, cellH: CGFloat, pad: CGFloat, originX: CGFloat) = (1, 130, 152, 14, 14)
 
     override var isFlipped: Bool { true }
 
@@ -556,7 +558,7 @@ private final class GridDocumentOverlayView: NSView {
         items: [BrowserFileItem],
         selected: Set<Int>,
         thumbSize: CGFloat,
-        metrics: (cols: Int, cellW: CGFloat, cellH: CGFloat, pad: CGFloat)
+        metrics: (cols: Int, cellW: CGFloat, cellH: CGFloat, pad: CGFloat, originX: CGFloat)
     ) {
         self.items = items
         self.selected = selected
@@ -589,7 +591,7 @@ private final class GridDocumentOverlayView: NSView {
                 guard idx < items.count else { break }
                 let item = items[idx]
 
-                let cellX = metrics.pad + CGFloat(col) * (metrics.cellW + metrics.pad)
+                let cellX = metrics.originX + CGFloat(col) * (metrics.cellW + metrics.pad)
                 let cellY = metrics.pad + CGFloat(row) * (metrics.cellH + metrics.pad)
                 let cellRect = NSRect(x: cellX, y: cellY, width: metrics.cellW, height: metrics.cellH)
 
@@ -620,7 +622,8 @@ private final class GridDocumentOverlayView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        let col = Int((pt.x - metrics.pad) / (metrics.cellW + metrics.pad))
+        guard pt.x >= metrics.originX else { return }
+        let col = Int((pt.x - metrics.originX) / (metrics.cellW + metrics.pad))
         let row = Int((pt.y - metrics.pad) / (metrics.cellH + metrics.pad))
         guard col >= 0, col < metrics.cols, row >= 0 else { return }
         let idx = row * metrics.cols + col

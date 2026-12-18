@@ -98,7 +98,9 @@ final class CodeLogPreviewView: NSView, NSOutlineViewDataSource, NSOutlineViewDe
         headerInfoLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .regular)
         headerInfoLabel.textColor = .secondaryLabelColor
         headerInfoLabel.lineBreakMode = .byTruncatingTail
-        headerInfoLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        headerInfoLabel.setContentCompressionResistancePriority(.fittingSizeCompression, for: .horizontal)
+        prevWindowBtn.isHidden = true
+        nextWindowBtn.isHidden = true
 
         let toolbar = NSStackView(views: [
             headerInfoLabel, NSView(),
@@ -109,6 +111,7 @@ final class CodeLogPreviewView: NSView, NSOutlineViewDataSource, NSOutlineViewDe
         toolbar.alignment = .centerY
         toolbar.spacing = 6
         toolbar.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
+        toolbar.veloAllowSplitResize()
 
         findField.placeholderString = "Regex find..."
         findField.controlSize = .small
@@ -131,6 +134,7 @@ final class CodeLogPreviewView: NSView, NSOutlineViewDataSource, NSOutlineViewDe
         findBar.alignment = .centerY
         findBar.spacing = 6
         findBar.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 5, right: 10)
+        findBar.veloAllowSplitResize()
 
         textView.isEditable = false
         textView.isSelectable = true
@@ -177,6 +181,7 @@ final class CodeLogPreviewView: NSView, NSOutlineViewDataSource, NSOutlineViewDe
         container.alignment = .leading
         container.spacing = 0
         container.translatesAutoresizingMaskIntoConstraints = false
+        container.veloAllowSplitResize()
         addSubview(container)
 
         NSLayoutConstraint.activate([
@@ -205,7 +210,10 @@ final class CodeLogPreviewView: NSView, NSOutlineViewDataSource, NSOutlineViewDe
         findStatusLabel.stringValue = ""
     }
 
-    func load(url: URL) {
+    private var pendingHighlightLine: UInt64?
+
+    func load(url: URL, highlightLine: UInt64? = nil) {
+        self.pendingHighlightLine = highlightLine
         loadGeneration &+= 1
         let gen = loadGeneration
         stopTail()
@@ -279,6 +287,9 @@ final class CodeLogPreviewView: NSView, NSOutlineViewDataSource, NSOutlineViewDe
                 guard let self, self.loadGeneration == generation else { return }
                 self.totalFileSize = fileSize
                 self.currentOffset = winOffset
+                let showPaging = (winOffset > 0 || truncated)
+                self.prevWindowBtn.isHidden = !showPaging
+                self.nextWindowBtn.isHidden = !showPaging
                 self.prevWindowBtn.isEnabled = winOffset > 0
                 self.nextWindowBtn.isEnabled = truncated
                 self.applyLoadedText(text, lineCount: lineCount, magicDesc: magic, truncated: truncated)
@@ -299,8 +310,28 @@ final class CodeLogPreviewView: NSView, NSOutlineViewDataSource, NSOutlineViewDe
 
         let highlighted = Self.highlight(text: text, language: currentLanguage)
         textView.textStorage?.setAttributedString(highlighted)
+        if let targetLine = pendingHighlightLine, targetLine > 0, currentOffset == 0 {
+            scrollToLine(targetLine)
+        }
         if !findField.stringValue.isEmpty {
             runRegexFind()
+        }
+    }
+
+    private func scrollToLine(_ lineNumber: UInt64) {
+        let lines = currentText.components(separatedBy: "\n")
+        let idx = Int(lineNumber) - 1
+        guard idx >= 0, idx < lines.count else { return }
+        var utf16Pos = 0
+        for i in 0..<idx {
+            utf16Pos += (lines[i] as NSString).length + 1
+        }
+        let lineLen = (lines[idx] as NSString).length
+        let range = NSRange(location: utf16Pos, length: max(1, lineLen))
+        if let storage = textView.textStorage, range.location + range.length <= storage.length {
+            storage.addAttribute(.backgroundColor, value: NSColor.systemTeal.withAlphaComponent(0.28), range: range)
+            textView.scrollRangeToVisible(range)
+            textView.showFindIndicator(for: range)
         }
     }
 

@@ -24,9 +24,20 @@ public final class OutlineBrowserViewController: NSViewController, NSOutlineView
     public var onVisibleColumnsChanged: (([VeloSortColumn]) -> Void)?
     public var onRequestRename: ((URL, String) -> Void)?
     public var onRequestAction: ((String, [BrowserFileItem]) -> Void)?
+    public var onRequestClearSearch: (() -> Void)?
 
     private let outlineView = NSOutlineView()
     private let scrollView = NSScrollView()
+    private let searchOverlayView = NSView()
+    private let overlaySpinner = NSProgressIndicator()
+    private let overlayIcon = NSImageView()
+    private let overlayTitle = NSTextField(labelWithString: "")
+    private let overlayDetail = NSTextField(wrappingLabelWithString: "")
+    private let overlayClearButton = NSButton(title: "Clear Search", target: nil, action: nil)
+    private var overlaySearchActive: Bool = false
+    private var overlayIsSearching: Bool = false
+    private var overlayQuery: String = ""
+    private var overlayRootName: String = ""
     private var rootNodes: [TreeNode] = []
     private var flatItemsByPath: [String: TreeNode] = [:]
     private var currentDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
@@ -88,12 +99,103 @@ public final class OutlineBrowserViewController: NSViewController, NSOutlineView
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(scrollView)
 
+        setupSearchOverlay(in: root)
+
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: root.topAnchor),
             scrollView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
+    }
+
+    private func setupSearchOverlay(in root: NSView) {
+        searchOverlayView.wantsLayer = true
+        searchOverlayView.isHidden = true
+        searchOverlayView.translatesAutoresizingMaskIntoConstraints = false
+
+        overlaySpinner.style = .spinning
+        overlaySpinner.controlSize = .regular
+        overlaySpinner.isDisplayedWhenStopped = false
+
+        overlayIcon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Search")
+        overlayIcon.contentTintColor = .secondaryLabelColor
+        overlayIcon.imageScaling = .scaleProportionallyDown
+        overlayIcon.widthAnchor.constraint(equalToConstant: 28).isActive = true
+        overlayIcon.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        overlayIcon.isHidden = true
+
+        overlayTitle.font = .systemFont(ofSize: 14, weight: .semibold)
+        overlayTitle.alignment = .center
+        overlayTitle.textColor = .labelColor
+
+        overlayDetail.font = VeloThemePalette.monoSmall
+        overlayDetail.alignment = .center
+        overlayDetail.textColor = .secondaryLabelColor
+        overlayDetail.maximumNumberOfLines = 3
+
+        overlayClearButton.bezelStyle = .rounded
+        overlayClearButton.controlSize = .small
+        overlayClearButton.target = self
+        overlayClearButton.action = #selector(overlayClearPressed)
+        overlayClearButton.isHidden = true
+
+        let stack = NSStackView(views: [overlaySpinner, overlayIcon, overlayTitle, overlayDetail, overlayClearButton])
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.veloAllowSplitResize()
+
+        searchOverlayView.addSubview(stack)
+        root.addSubview(searchOverlayView)
+
+        NSLayoutConstraint.activate([
+            searchOverlayView.topAnchor.constraint(equalTo: root.topAnchor, constant: 28),
+            searchOverlayView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            searchOverlayView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            searchOverlayView.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+
+            stack.centerXAnchor.constraint(equalTo: searchOverlayView.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: searchOverlayView.centerYAnchor),
+            stack.widthAnchor.constraint(lessThanOrEqualTo: searchOverlayView.widthAnchor, constant: -48)
+        ])
+    }
+
+    @objc private func overlayClearPressed() {
+        onRequestClearSearch?()
+    }
+
+    public func setSearchOverlayState(isActive: Bool, isSearching: Bool, query: String, rootName: String) {
+        overlaySearchActive = isActive
+        overlayIsSearching = isSearching
+        overlayQuery = query
+        overlayRootName = rootName
+        updateSearchOverlayVisibility()
+    }
+
+    private func updateSearchOverlayVisibility() {
+        guard overlaySearchActive && rootNodes.isEmpty else {
+            overlaySpinner.stopAnimation(nil)
+            searchOverlayView.isHidden = true
+            return
+        }
+        searchOverlayView.isHidden = false
+        if overlayIsSearching {
+            overlayIcon.isHidden = true
+            overlayClearButton.isHidden = true
+            overlaySpinner.isHidden = false
+            overlaySpinner.startAnimation(nil)
+            overlayTitle.stringValue = "Searching recursively in \(overlayRootName)…"
+            overlayDetail.stringValue = overlayQuery
+        } else {
+            overlaySpinner.stopAnimation(nil)
+            overlaySpinner.isHidden = true
+            overlayIcon.isHidden = false
+            overlayClearButton.isHidden = false
+            overlayTitle.stringValue = "No matching files or folders"
+            overlayDetail.stringValue = "Nothing under \(overlayRootName) matched \"\(overlayQuery)\"."
+        }
     }
 
     private func defaultWidth(for col: VeloSortColumn) -> CGFloat {
@@ -124,6 +226,8 @@ public final class OutlineBrowserViewController: NSViewController, NSOutlineView
         isFuzzyFlatList: Bool
     ) {
         let dirChanged = (self.currentDirectory.path != directory.path)
+        let prevSelectedPaths = selectedItems().map(\.url.path)
+        let prevFirstMatchLine = selectedItems().first?.contentMatchLine
         self.currentDirectory = directory
         self.sortColumn = sortColumn
         self.sortAscending = sortAscending
@@ -140,11 +244,25 @@ public final class OutlineBrowserViewController: NSViewController, NSOutlineView
         self.flatItemsByPath = Dictionary(rootNodes.map { ($0.item.url.path, $0) }, uniquingKeysWith: { first, _ in first })
         outlineView.reloadData()
 
-        if !rootNodes.isEmpty && (dirChanged || outlineView.selectedRowIndexes.isEmpty) {
-            outlineView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-            outlineView.scrollRowToVisible(0)
+        if !rootNodes.isEmpty {
+            if !dirChanged, let prevPath = prevSelectedPaths.first,
+               let matchRow = rootNodes.firstIndex(where: { $0.item.url.path == prevPath }) {
+                outlineView.selectRowIndexes(IndexSet(integer: matchRow), byExtendingSelection: false)
+            } else {
+                outlineView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                outlineView.scrollRowToVisible(0)
+            }
         }
-        emitSelection()
+
+        updateSearchOverlayVisibility()
+
+        let newSel = selectedItems()
+        let newSelectedPaths = newSel.map(\.url.path)
+        let newFirstMatchLine = newSel.first?.contentMatchLine
+        // Avoid re-triggering Preview + Inspector + BLAKE3 hashing on streaming crawl ticks when selection is unchanged
+        if dirChanged || newSelectedPaths != prevSelectedPaths || newFirstMatchLine != prevFirstMatchLine {
+            emitSelection()
+        }
     }
 
     public func applyDensity(_ density: RowDensity) {
@@ -357,13 +475,9 @@ public final class OutlineBrowserViewController: NSViewController, NSOutlineView
             return cell
         }
 
-        let id = NSUserInterfaceItemIdentifier("TextCell")
-        let label = (outlineView.makeView(withIdentifier: id, owner: nil) as? NSTextField) ?? {
-            let tf = NSTextField(labelWithString: "")
-            tf.identifier = id
-            tf.lineBreakMode = .byTruncatingTail
-            return tf
-        }()
+        let id = NSUserInterfaceItemIdentifier("CenterTextCell")
+        let cell = (outlineView.makeView(withIdentifier: id, owner: nil) as? OutlineCenterTextCell) ?? OutlineCenterTextCell(identifier: id)
+        let label = cell.label
 
         switch colKind {
         case .git:
@@ -415,7 +529,7 @@ public final class OutlineBrowserViewController: NSViewController, NSOutlineView
         case .name:
             break
         }
-        return label
+        return cell
     }
 
     public func outlineViewSelectionDidChange(_ notification: Notification) {
@@ -472,6 +586,7 @@ public final class OutlineBrowserViewController: NSViewController, NSOutlineView
             ("-", ""),
             ("Copy Full Path", "forensics.copyPath"),
             ("Copy BLAKE3 Hash", "forensics.copyBlake3"),
+            ("Open Containing Folder", "nav.revealParent"),
             ("Reveal in Finder", "forensics.revealInFinder"),
             ("-", ""),
             ("Move to Trash", "file.trash")
@@ -501,9 +616,33 @@ public final class OutlineBrowserViewController: NSViewController, NSOutlineView
 }
 
 @MainActor
+private final class OutlineCenterTextCell: NSTableCellView {
+    let label = NSTextField(labelWithString: "")
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        label.lineBreakMode = .byTruncatingTail
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4)
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
+@MainActor
 private final class OutlineNameCell: NSTableCellView {
     private let iconView = NSImageView()
     private let nameField = NSTextField(labelWithString: "")
+    private let subpathLabel = NSTextField(labelWithString: "")
     private let badgeLabel = NSTextField(labelWithString: "")
 
     init(identifier: NSUserInterfaceItemIdentifier) {
@@ -516,17 +655,25 @@ private final class OutlineNameCell: NSTableCellView {
 
         nameField.lineBreakMode = .byTruncatingMiddle
         nameField.font = VeloThemePalette.uiFont
+        nameField.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+
+        subpathLabel.font = VeloThemePalette.monoSmall
+        subpathLabel.textColor = .tertiaryLabelColor
+        subpathLabel.lineBreakMode = .byTruncatingMiddle
+        subpathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        subpathLabel.isHidden = true
 
         badgeLabel.font = VeloThemePalette.monoSmall
         badgeLabel.textColor = .tertiaryLabelColor
         badgeLabel.setContentHuggingPriority(.required, for: .horizontal)
 
-        let stack = NSStackView(views: [iconView, nameField, NSView(), badgeLabel])
+        let stack = NSStackView(views: [iconView, nameField, subpathLabel, NSView(), badgeLabel])
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 6
-        stack.edgeInsets = NSEdgeInsets(top: 1, left: 4, bottom: 1, right: 4)
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 4)
         stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.veloAllowSplitResize()
         addSubview(stack)
 
         NSLayoutConstraint.activate([
@@ -578,6 +725,21 @@ private final class OutlineNameCell: NSTableCellView {
                 accentColor: palette.accent,
                 font: VeloThemePalette.uiFont
             )
+        }
+
+        if let line = item.contentMatchLine, let preview = item.contentMatchPreview {
+            let trimmedPrev = preview.trimmingCharacters(in: .whitespacesAndNewlines)
+            let relPart = item.relativeSubpath.map { "\($0)  •  " } ?? ""
+            subpathLabel.stringValue = "\(relPart)L\(line): \(trimmedPrev)"
+            subpathLabel.textColor = .systemTeal
+            subpathLabel.isHidden = false
+        } else if let rel = item.relativeSubpath, !rel.isEmpty {
+            subpathLabel.stringValue = rel
+            subpathLabel.textColor = .tertiaryLabelColor
+            subpathLabel.isHidden = false
+        } else {
+            subpathLabel.stringValue = ""
+            subpathLabel.isHidden = true
         }
 
         if item.isDataless {

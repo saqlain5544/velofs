@@ -44,6 +44,7 @@ final class DirectoryDashboardPreviewView: NSView {
         topChildrenStack.orientation = .vertical
         topChildrenStack.alignment = .leading
         topChildrenStack.spacing = 5
+        topChildrenStack.veloAllowSplitResize()
 
         readmeTextView.isEditable = false
         readmeTextView.isSelectable = true
@@ -64,12 +65,14 @@ final class DirectoryDashboardPreviewView: NSView {
         header.spacing = 6
         header.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 8, right: 12)
         header.translatesAutoresizingMaskIntoConstraints = false
+        header.veloAllowSplitResize()
 
         let root = NSStackView(views: [header, readmeScroll])
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 0
         root.translatesAutoresizingMaskIntoConstraints = false
+        root.veloAllowSplitResize()
         addSubview(root)
 
         NSLayoutConstraint.activate([
@@ -199,10 +202,15 @@ final class DirectoryDashboardPreviewView: NSView {
                     bar.maxValue = 1
                     bar.doubleValue = Double(childBytes) / Double(maxBytes)
                     bar.controlSize = .small
-                    bar.widthAnchor.constraint(equalToConstant: 140).isActive = true
+                    let barW = bar.widthAnchor.constraint(equalToConstant: 90)
+                    barW.priority = .defaultHigh
+                    barW.isActive = true
+                    bar.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
                     let btn = NSButton(title: (child.isDir ? "📁 " : "📄 ") + child.name, target: self, action: #selector(self.childClicked(_:)))
                     btn.bezelStyle = .inline
+                    btn.lineBreakMode = .byTruncatingTail
+                    btn.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
                     btn.tag = idx
                     btn.isEnabled = child.isDir
 
@@ -210,19 +218,22 @@ final class DirectoryDashboardPreviewView: NSView {
                     szLbl.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
                     szLbl.textColor = .secondaryLabelColor
                     szLbl.alignment = .right
-                    szLbl.widthAnchor.constraint(equalToConstant: 72).isActive = true
+                    let szW = szLbl.widthAnchor.constraint(equalToConstant: 64)
+                    szW.priority = .defaultHigh
+                    szW.isActive = true
 
                     let row = NSStackView(views: [btn, NSView(), bar, szLbl])
                     row.orientation = .horizontal
                     row.alignment = .centerY
-                    row.spacing = 8
+                    row.spacing = 6
+                    row.veloAllowSplitResize()
                     self.topChildrenStack.addArrangedSubview(row)
                     row.widthAnchor.constraint(equalTo: self.topChildrenStack.widthAnchor).isActive = true
                 }
 
                 if let readmeRaw {
                     self.readmeScroll.isHidden = false
-                    let attr = DocumentMedia3DPreviewView.renderMarkupAttributedString(readmeRaw, ext: "md")
+                    let attr = VeloMarkdownRenderer.render(markdown: readmeRaw, baseURL: url, maxImageWidth: 340).attributedString
                     self.readmeTextView.textStorage?.setAttributedString(attr)
                 } else {
                     self.readmeScroll.isHidden = true

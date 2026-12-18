@@ -1343,9 +1343,11 @@ public final class DeepMetadataInspectorViewController: NSViewController {
 
         badgeStack.orientation = .horizontal
         badgeStack.spacing = 6
+        badgeStack.veloAllowSplitResize()
 
         tabSegment.selectedSegment = 0
         tabSegment.segmentStyle = .texturedRounded
+        tabSegment.segmentDistribution = .fillEqually
         tabSegment.controlSize = .small
         tabSegment.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tabSegment.target = self
@@ -1353,7 +1355,9 @@ public final class DeepMetadataInspectorViewController: NSViewController {
 
         tabView.tabViewType = .noTabsNoBorder
         tabView.setContentHuggingPriority(.defaultLow, for: .vertical)
+        tabView.setContentHuggingPriority(.defaultLow, for: .horizontal)
         tabView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tabView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         tabView.addTabViewItem(makeTabItem(id: "general", view: buildGeneralTab()))
         tabView.addTabViewItem(makeTabItem(id: "domain", view: buildDomainTab()))
         tabView.addTabViewItem(makeTabItem(id: "xattr", view: buildXattrAndHashTab()))
@@ -1364,6 +1368,7 @@ public final class DeepMetadataInspectorViewController: NSViewController {
         mainStack.alignment = .leading
         mainStack.spacing = 6
         mainStack.translatesAutoresizingMaskIntoConstraints = false
+        mainStack.veloAllowSplitResize()
         root.addSubview(mainStack)
 
         NSLayoutConstraint.activate([
@@ -1387,6 +1392,7 @@ public final class DeepMetadataInspectorViewController: NSViewController {
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
+        stack.veloAllowSplitResize()
 
         unitToggleButton.bezelStyle = .rounded
         unitToggleButton.controlSize = .small
@@ -1400,6 +1406,7 @@ public final class DeepMetadataInspectorViewController: NSViewController {
 
         let sizeHeader = NSStackView(views: [makeSectionHeader("Storage & APFS"), NSView(), unitToggleButton])
         sizeHeader.orientation = .horizontal
+        sizeHeader.veloAllowSplitResize()
         stack.addArrangedSubview(sizeHeader)
         sizeHeader.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
@@ -1426,6 +1433,7 @@ public final class DeepMetadataInspectorViewController: NSViewController {
         let effRow = NSStackView(views: [configureValueLabel(effectiveAccessVal, mono: true), effectiveAccessBadge])
         effRow.orientation = .horizontal
         effRow.spacing = 6
+        effRow.veloAllowSplitResize()
 
         stack.addArrangedSubview(makeKeyValueGrid([
             ("Created", configureValueLabel(birthtimeVal, mono: true)),
@@ -1448,6 +1456,7 @@ public final class DeepMetadataInspectorViewController: NSViewController {
         let tagRow = NSStackView(views: [finderTagsField, saveTagsButton])
         tagRow.orientation = .horizontal
         tagRow.spacing = 6
+        tagRow.veloAllowSplitResize()
         stack.addArrangedSubview(tagRow)
         tagRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
@@ -1463,6 +1472,7 @@ public final class DeepMetadataInspectorViewController: NSViewController {
         let cmtRow = NSStackView(views: [spotlightCommentField, saveCommentButton])
         cmtRow.orientation = .horizontal
         cmtRow.spacing = 6
+        cmtRow.veloAllowSplitResize()
         stack.addArrangedSubview(cmtRow)
         cmtRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
@@ -1473,6 +1483,7 @@ public final class DeepMetadataInspectorViewController: NSViewController {
         domainStack.orientation = .vertical
         domainStack.alignment = .leading
         domainStack.spacing = 10
+        domainStack.veloAllowSplitResize()
         return wrapInScrollView(domainStack)
     }
 
@@ -1481,6 +1492,7 @@ public final class DeepMetadataInspectorViewController: NSViewController {
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
+        stack.veloAllowSplitResize()
 
         addXattrButton.controlSize = .small
         addXattrButton.target = self
@@ -1497,6 +1509,7 @@ public final class DeepMetadataInspectorViewController: NSViewController {
         let xHdr = NSStackView(views: [makeSectionHeader("Extended Attributes (xattr)"), NSView(), addXattrButton, removeXattrButton, copyXattrButton])
         xHdr.orientation = .horizontal
         xHdr.spacing = 4
+        xHdr.veloAllowSplitResize()
         stack.addArrangedSubview(xHdr)
         xHdr.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
@@ -1529,11 +1542,13 @@ public final class DeepMetadataInspectorViewController: NSViewController {
         let hHdr = NSStackView(views: [makeSectionHeader("Cryptographic Hashes"), NSView(), computeHashesButton, compareClipboardButton])
         hHdr.orientation = .horizontal
         hHdr.spacing = 4
+        hHdr.veloAllowSplitResize()
         stack.addArrangedSubview(hHdr)
         hHdr.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
         let statusRow = NSStackView(views: [hashStatusLabel, NSView(), clipboardMatchLabel])
         statusRow.orientation = .horizontal
+        statusRow.veloAllowSplitResize()
         stack.addArrangedSubview(statusRow)
         statusRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
@@ -1551,6 +1566,7 @@ public final class DeepMetadataInspectorViewController: NSViewController {
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
+        stack.veloAllowSplitResize()
 
         stack.addArrangedSubview(makeSectionHeader("Provenance & Quarantine"))
         quarantineVal.font = InspectorFormatting.monoSmall
@@ -1572,6 +1588,7 @@ public final class DeepMetadataInspectorViewController: NSViewController {
 
         let pHdr = NSStackView(views: [makeSectionHeader("Live Open File Descriptors"), NSView(), refreshPidsButton])
         pHdr.orientation = .horizontal
+        pHdr.veloAllowSplitResize()
         stack.addArrangedSubview(pHdr)
         pHdr.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
@@ -1598,10 +1615,13 @@ public final class DeepMetadataInspectorViewController: NSViewController {
     private func wrapInScrollView(_ content: NSView) -> NSScrollView {
         content.translatesAutoresizingMaskIntoConstraints = false
         content.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        content.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
+        scroll.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        scroll.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         let clip = NSClipView()
         clip.drawsBackground = false
         scroll.contentView = clip
@@ -1625,6 +1645,8 @@ public final class DeepMetadataInspectorViewController: NSViewController {
         let lbl = NSTextField(labelWithString: text)
         lbl.font = InspectorFormatting.sectionFont
         lbl.textColor = .labelColor
+        lbl.lineBreakMode = .byTruncatingTail
+        lbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return lbl
     }
 
@@ -1644,6 +1666,7 @@ public final class DeepMetadataInspectorViewController: NSViewController {
         let row = NSStackView(views: [configureValueLabel(label, mono: true), copyBtn])
         row.orientation = .horizontal
         row.spacing = 6
+        row.veloAllowSplitResize()
         return row
     }
 
@@ -1653,11 +1676,14 @@ public final class DeepMetadataInspectorViewController: NSViewController {
             k.font = InspectorFormatting.labelFont
             k.textColor = .secondaryLabelColor
             k.alignment = .right
+            val.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             return [k, val]
         }
         let grid = NSGridView(views: gridRows)
         grid.rowSpacing = 4
         grid.columnSpacing = 10
+        grid.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        grid.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         if grid.numberOfColumns >= 2 {
             grid.column(at: 0).width = 96
         }
@@ -1678,6 +1704,7 @@ public final class DeepMetadataInspectorViewController: NSViewController {
         stack.alignment = .leading
         stack.spacing = 4
         stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.veloAllowSplitResize()
 
         stack.addArrangedSubview(makeSectionHeader(title))
         let kv: [(String, NSView)] = rows.map { k, v, mono in

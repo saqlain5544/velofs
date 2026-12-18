@@ -376,6 +376,7 @@ final class MetalImagePreviewView: NSView, MTKViewDelegate {
         row1.orientation = .horizontal
         row1.alignment = .centerY
         row1.spacing = 6
+        row1.veloAllowSplitResize()
 
         let row2 = NSStackView(views: [
             expLabel, exposureSlider, gamLabel, gammaSlider, NSView()
@@ -383,6 +384,7 @@ final class MetalImagePreviewView: NSView, MTKViewDelegate {
         row2.orientation = .horizontal
         row2.alignment = .centerY
         row2.spacing = 6
+        row2.veloAllowSplitResize()
         exposureSlider.widthAnchor.constraint(equalToConstant: 84).isActive = true
         gammaSlider.widthAnchor.constraint(equalToConstant: 84).isActive = true
 
@@ -391,6 +393,7 @@ final class MetalImagePreviewView: NSView, MTKViewDelegate {
         topBar.alignment = .leading
         topBar.spacing = 4
         topBar.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
+        topBar.veloAllowSplitResize()
 
         playButton.bezelStyle = .rounded
         playButton.controlSize = .small
@@ -405,6 +408,7 @@ final class MetalImagePreviewView: NSView, MTKViewDelegate {
         animBar.spacing = 8
         animBar.edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
         animBar.isHidden = true
+        animBar.veloAllowSplitResize()
 
         loupeLabel.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
         loupeLabel.textColor = .labelColor
@@ -417,6 +421,7 @@ final class MetalImagePreviewView: NSView, MTKViewDelegate {
         rootStack.alignment = .leading
         rootStack.spacing = 0
         rootStack.translatesAutoresizingMaskIntoConstraints = false
+        rootStack.veloAllowSplitResize()
         addSubview(rootStack)
 
         loupeLabel.translatesAutoresizingMaskIntoConstraints = false

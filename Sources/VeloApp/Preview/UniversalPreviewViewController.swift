@@ -43,6 +43,7 @@ private final class VeloStatusCardView: NSView {
         stack.alignment = .centerX
         stack.spacing = 10
         stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.veloAllowSplitResize()
         addSubview(stack)
 
         NSLayoutConstraint.activate([
@@ -135,7 +136,7 @@ public final class UniversalPreviewViewController: NSViewController {
         titleStack.orientation = .vertical
         titleStack.alignment = .leading
         titleStack.spacing = 1
-        titleStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleStack.veloAllowSplitResize()
 
         modeSegment.selectedSegment = 0
         modeSegment.controlSize = .small
@@ -158,6 +159,7 @@ public final class UniversalPreviewViewController: NSViewController {
         headerBar.alignment = .centerY
         headerBar.spacing = 6
         headerBar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        headerBar.veloAllowSplitResize()
 
         headerBar.translatesAutoresizingMaskIntoConstraints = false
 
@@ -196,7 +198,10 @@ public final class UniversalPreviewViewController: NSViewController {
 
     // MARK: - Public Interface
 
-    public func preview(url: URL, arenaHandle: VeloArenaHandle?, nodeID: UInt32) {
+    private var pendingHighlightLine: UInt64?
+
+    public func preview(url: URL, arenaHandle: VeloArenaHandle?, nodeID: UInt32, highlightLine: UInt64? = nil) {
+        self.pendingHighlightLine = highlightLine
         preview(url: url, arena: arenaHandle?.rawPointer, nodeID: nodeID)
     }
 
@@ -435,7 +440,7 @@ public final class UniversalPreviewViewController: NSViewController {
         }
 
         // 4. Rich Markup
-        if ext == "md" || ext == "markdown" || ext == "org" || ext == "tex" || ext == "latex" || ext == "html" || ext == "htm" {
+        if ext == "md" || ext == "markdown" || ext == "mdx" || ext == "mdown" || ext == "mkd" || ext == "rmd" || ext == "org" || ext == "tex" || ext == "latex" || ext == "html" || ext == "htm" {
             hostView(docMedia3DView)
             docMedia3DView.loadMarkup(url: url)
             return
@@ -500,7 +505,7 @@ public final class UniversalPreviewViewController: NSViewController {
         ]
         if codeExts.contains(ext) || url.lastPathComponent.lowercased() == "makefile" {
             hostView(codeLogView)
-            codeLogView.load(url: url)
+            codeLogView.load(url: url, highlightLine: pendingHighlightLine)
             return
         }
 
@@ -528,7 +533,7 @@ public final class UniversalPreviewViewController: NSViewController {
                     self.tabularView.loadParquet(url: url)
                 } else if rc == 0 && !isBinary {
                     self.hostView(self.codeLogView)
-                    self.codeLogView.load(url: url)
+                    self.codeLogView.load(url: url, highlightLine: self.pendingHighlightLine)
                 } else {
                     self.hostView(self.inspectorView)
                     self.inspectorView.loadHex(url: url)
