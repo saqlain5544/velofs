@@ -1,0 +1,4 @@
+module CVeloCore {
+    header "velocore_abi.h"
+    export *
+}
